@@ -66,7 +66,10 @@ impl StagedFile {
             temporary,
             final_path,
         } = self;
+        // Jusqu'ici les octets sont dans les tampons de l'application et du système : une coupure
+        // de courant les perdait, et le fichier renommé apparaissait vide. Sur disque d'abord.
         file.flush()?;
+        file.get_ref().sync_all()?;
         drop(file);
         std::fs::rename(&temporary, &final_path).map_err(|e| {
             DnaError::Io(std::io::Error::new(
@@ -74,9 +77,27 @@ impl StagedFile {
                 format!("{} -> {}: {e}", temporary.display(), final_path.display()),
             ))
         })?;
+        sync_directory(&final_path);
         Ok(final_path)
     }
 }
+
+/// Force l'écriture du dossier de `path` : sur Unix, le renommage n'est durable que lorsque le
+/// dossier qui le porte l'est aussi. Au mieux — un dossier qu'on ne peut pas ouvrir, ou Windows,
+/// où un dossier ne s'ouvre pas ainsi — n'a pas à faire échouer l'écriture.
+#[cfg(unix)]
+fn sync_directory(path: &Path) {
+    let Some(directory) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return;
+    };
+    let _ = std::fs::File::open(directory).and_then(|directory| directory.sync_all());
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_: &Path) {}
 
 /// Écrit des enregistrements FASTA au fil de l'eau, séquences repliées à 60 nucléotides par
 /// ligne.

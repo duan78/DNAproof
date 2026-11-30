@@ -225,6 +225,49 @@ where
     send(app, request).await
 }
 
+/// Comme [`post`], avec un en-tête de plus — celui d'un navigateur.
+async fn post_with<S, B, E>(
+    app: &S,
+    path: &str,
+    mut form: Form,
+    name: &'static str,
+    value: &'static str,
+) -> Reply
+where
+    S: Service<Request, Response = ServiceResponse<B>, Error = E>,
+    E: Debug,
+    B: MessageBody,
+{
+    form.body
+        .extend_from_slice(format!("--{}--\r\n", form.boundary).as_bytes());
+    let request = test::TestRequest::post()
+        .uri(path)
+        .local()
+        .insert_header((
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={}", form.boundary),
+        ))
+        .insert_header((name, value))
+        .set_payload(form.body)
+        .to_request();
+    send(app, request).await
+}
+
+/// Comme [`delete`], avec un en-tête de plus.
+async fn delete_with<S, B, E>(app: &S, path: &str, name: &'static str, value: &'static str) -> Reply
+where
+    S: Service<Request, Response = ServiceResponse<B>, Error = E>,
+    E: Debug,
+    B: MessageBody,
+{
+    let request = test::TestRequest::delete()
+        .uri(path)
+        .local()
+        .insert_header((name, value))
+        .to_request();
+    send(app, request).await
+}
+
 async fn encode<S, B, E>(
     app: &S,
     file_name: &str,
@@ -767,6 +810,80 @@ async fn an_oversized_file_is_refused() {
 }
 
 #[actix_web::test]
+async fn a_form_is_bounded_by_its_fields_and_their_text() {
+    // Régression : chaque champ texte était borné, mais ni leur nombre ni leur taille cumulée.
+    // L'extracteur `Multipart` lit le flux brut : sans ces bornes, un formulaire de dizaines de
+    // milliers de champs tenait des giga-octets en mémoire.
+    let scratch = Scratch::new();
+    let state = state(&scratch, 25 * 1024 * 1024, None).await;
+    let app = test::init_service(adn_web::app!(
+        state,
+        &Path::new(CRATE).join("static"),
+        HostPolicy::LOCAL
+    ))
+    .await;
+
+    // Seize champs : la lecture les accepte — c'est l'absence de fichier, ensuite, qui est
+    // refusée.
+    let mut form = Form::new();
+    for _ in 0..16 {
+        form = form.field("inconnu", "x");
+    }
+    let reply = post(&app, "/api/encode", form).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(reply.text().contains("aucun fichier"), "{}", reply.text());
+
+    // Dix-sept : refusés.
+    let mut form = Form::new();
+    for _ in 0..17 {
+        form = form.field("inconnu", "x");
+    }
+    let reply = post(&app, "/api/encode", form).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(reply.text().contains("trop de champs"), "{}", reply.text());
+
+    // Deux champs de 9 Kio : 18 Kio de texte, au-delà des 16 Kio cumulés. Chacun, seul, passe.
+    let text = "x".repeat(9 * 1024);
+    let form = Form::new().field("inconnu", &text).field("inconnu", &text);
+    let reply = post(&app, "/api/encode", form).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(reply.text().contains("trop long"), "{}", reply.text());
+}
+
+#[actix_web::test]
+async fn a_full_queue_is_judged_before_the_file_is_read() {
+    // Régression : le fichier était lu et gardé en mémoire avant que la file ne le refuse.
+    let scratch = Scratch::new();
+    let state = state(&scratch, 2048, None).await;
+    let app = test::init_service(adn_web::app!(
+        state.clone(),
+        &Path::new(CRATE).join("static"),
+        HostPolicy::LOCAL
+    ))
+    .await;
+
+    // Seize tâches en attente (deux emplacements de travail, huit chacune) : la file est pleine.
+    for _ in 0..16 {
+        state.jobs.submit(JobKind::Encode, None);
+    }
+    // Un fichier trop volumineux dans une file pleine : c'est la file qui répond.
+    let reply = post(
+        &app,
+        "/api/encode",
+        Form::new().file("file", "gros.bin", &vec![0u8; 4096]),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        reply.text()
+    );
+    let refused = reply.json()["error"].as_str().unwrap().to_string();
+    assert!(refused.contains("trop de tâches"), "{refused}");
+}
+
+#[actix_web::test]
 async fn a_bad_archive_fails_with_an_explanation() {
     let scratch = Scratch::new();
     let state = state(&scratch, 25 * 1024 * 1024, None).await;
@@ -906,6 +1023,84 @@ async fn a_restored_file_above_the_upload_limit_is_refused() {
         get(&app, &format!("/download/{id}")).await.status,
         StatusCode::NOT_FOUND
     );
+}
+
+#[actix_web::test]
+async fn a_cross_site_request_cannot_create_or_delete_a_job() {
+    // Régression : sans CORS, un site tiers ne lit pas les réponses du serveur ; mais un
+    // formulaire `multipart/form-data` part sans pré-vérification. Une page visitée pendant que
+    // le serveur tourne pouvait y créer des tâches, et remplir le disque.
+    let scratch = Scratch::new();
+    let state = state(&scratch, 25 * 1024 * 1024, None).await;
+    let app = test::init_service(adn_web::app!(
+        state.clone(),
+        &Path::new(CRATE).join("static"),
+        HostPolicy::LOCAL
+    ))
+    .await;
+    let form = || Form::new().file("file", "lettre.txt", LETTER);
+
+    // Un navigateur sur la page du serveur : son origine est celle de la requête.
+    let reply = post_with(
+        &app,
+        "/api/encode",
+        form(),
+        "origin",
+        "http://127.0.0.1:8080",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+    let job_id = reply.json()["job_id"].as_str().unwrap().to_string();
+    let job = finished(&app, &job_id).await;
+    assert_eq!(job["status"], "complete", "{job}");
+
+    // L'origine d'un autre site, même port : refusée.
+    let reply = post_with(
+        &app,
+        "/api/encode",
+        form(),
+        "origin",
+        "http://evil.example:8080",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
+    assert!(reply.json()["error"]
+        .as_str()
+        .unwrap()
+        .contains("inter-site"));
+    // Un cadre isolé : l'origine « null ».
+    let reply = post_with(&app, "/api/encode", form(), "origin", "null").await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
+    // Sans `Origin`, l'aveu du navigateur.
+    let reply = post_with(&app, "/api/encode", form(), "sec-fetch-site", "cross-site").await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
+    assert!(
+        get(&app, "/api/jobs").await.json()["jobs"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 1,
+        "aucune tâche n'a été créée"
+    );
+
+    // La suppression d'une tâche, de même.
+    let refused = delete_with(
+        &app,
+        &format!("/api/jobs/{job_id}"),
+        "origin",
+        "https://evil.example",
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text());
+    assert_eq!(
+        get(&app, &format!("/api/jobs/{job_id}")).await.status,
+        StatusCode::OK,
+        "la tâche reste"
+    );
+
+    // Un client hors navigateur, sans ces en-têtes, passe : un script `curl`, l'API.
+    let accepted = delete(&app, &format!("/api/jobs/{job_id}")).await;
+    assert_eq!(accepted.status, StatusCode::NO_CONTENT);
 }
 
 #[actix_web::test]

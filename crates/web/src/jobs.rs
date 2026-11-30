@@ -158,6 +158,25 @@ impl JobRegistry {
         job
     }
 
+    /// Dépose une tâche si moins de `max_pending` tâches n'attendent ou ne travaillent déjà ;
+    /// `None` sinon. Le compte et le dépôt tiennent au même verrou : deux requêtes contrôlées
+    /// ensemble ne passent pas la limite à deux.
+    pub fn try_submit(
+        &self,
+        kind: JobKind,
+        source_name: Option<String>,
+        max_pending: usize,
+    ) -> Option<Job> {
+        let mut jobs = self.write_jobs();
+        let pending = jobs.values().filter(|job| !job.is_finished()).count();
+        if pending >= max_pending {
+            return None;
+        }
+        let job = Job::new(kind, source_name);
+        jobs.insert(job.id.clone(), job.clone());
+        Some(job)
+    }
+
     /// Une tâche, par son identifiant.
     pub fn get(&self, id: &str) -> Option<Job> {
         self.read_jobs().get(id).cloned()
@@ -256,12 +275,44 @@ impl JobRegistry {
         if retention_minutes == 0 {
             return Vec::new();
         }
-        let cutoff = now.as_second() - (retention_minutes as i64) * 60;
+        // Une durée de conservation démesurée ne déborde pas : elle conserve tout.
+        let minutes = i64::try_from(retention_minutes).unwrap_or(i64::MAX);
+        let cutoff = now.as_second().saturating_sub(minutes.saturating_mul(60));
         self.read_jobs()
             .iter()
             .filter(|(_, job)| job.is_finished() && job.updated_at.as_second() < cutoff)
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// Efface du dossier des résultats les fichiers qu'aucune tâche ne désigne, et rend leur
+    /// nombre. Au démarrage, il en reste toujours : les résultats d'une exécution précédente
+    /// quand la base est désactivée, ceux des décodages, jamais retrouvés, et les fichiers
+    /// temporaires d'une écriture interrompue. Inaccessibles, ils occupaient le disque sans fin.
+    ///
+    /// Ne sont effacés que les fichiers nommés comme un résultat (`<identifiant>.fasta` ou
+    /// `.bin`, et leurs temporaires) : tout autre fichier reste.
+    pub fn discard_orphans(&self) -> std::io::Result<usize> {
+        let known: Vec<String> = self.read_jobs().keys().cloned().collect();
+        let mut discarded = 0usize;
+        for entry in std::fs::read_dir(&self.directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some((id, partial)) = name.to_str().and_then(result_owner) else {
+                continue;
+            };
+            // Un temporaire n'appartient à personne au démarrage : aucune écriture est en cours.
+            if !partial && known.iter().any(|known| known == id) {
+                continue;
+            }
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => discarded += 1,
+                // Déjà parti : quelqu'un d'autre nettoie.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(discarded)
     }
 
     /// Efface en base l'archive d'une tâche retirée.
@@ -411,6 +462,22 @@ pub fn launch(
         };
         registry.finish(&job_id, outcome);
     });
+}
+
+/// L'identifiant de la tâche à qui appartient un fichier nommé comme un résultat — `<id>.fasta`
+/// ou `<id>.bin` —, et si le fichier n'en est que le temporaire `.<id>.fasta.part`. Seuls les
+/// identifiants que le serveur produit sont reconnus : trente-six lettres et chiffres.
+fn result_owner(name: &str) -> Option<(&str, bool)> {
+    let (name, partial) = match name.strip_prefix('.') {
+        Some(rest) => (rest.strip_suffix(".part")?, true),
+        None => (name, false),
+    };
+    let id = name
+        .strip_suffix(".fasta")
+        .or_else(|| name.strip_suffix(".bin"))?;
+    (id.len() == 36
+        && Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string().eq_ignore_ascii_case(id)))
+    .then_some((id, partial))
 }
 
 /// Écrit une archive à partir des oligos de la base. Les en-têtes retrouvent leur forme
@@ -590,7 +657,63 @@ mod tests {
             registry.expired(later, 0).is_empty(),
             "une durée nulle garde tout"
         );
+        // Une durée démesurée non plus : elle conservait tout en débordant.
+        assert!(
+            registry.expired(later, u64::MAX).is_empty(),
+            "une durée démesurée garde tout"
+        );
         let _ = std::fs::remove_dir_all(directory("expire"));
+    }
+
+    #[test]
+    fn results_without_a_job_are_discarded_at_startup() {
+        // Régression : seules les tâches en mémoire étaient nettoyées. Sans base, chaque
+        // redémarrage rendait orphelin tout le dossier des résultats — et il restait.
+        let root = directory("orphans");
+        let _ = std::fs::remove_dir_all(&root);
+        let registry = JobRegistry::new(root.join("uploads"), 2, None).unwrap();
+        let job = registry.submit(JobKind::Encode, None);
+        registry.finish(
+            &job.id,
+            Ok(Outcome {
+                file_name: "a.fasta".into(),
+                sha256: String::new(),
+                size: 4,
+                stats: serde_json::json!({}),
+            }),
+        );
+        let kept = registry.result_path(&job.id, JobKind::Encode);
+        std::fs::write(&kept, b">adn\n").unwrap();
+
+        let orphan = "0b0e0000-0000-4000-8000-00000000dead";
+        let discarded = [
+            format!("{orphan}.bin"),
+            format!(".{orphan}.fasta.part"),
+            format!("{orphan}.fasta"),
+            // Le temporaire d'une tâche connue : rien ne s'écrit au démarrage.
+            format!(".{job_id}.bin.part", job_id = job.id),
+        ];
+        let kept_too = ["notes.txt", "pas-un-identifiant.fasta"].map(String::from);
+        for name in discarded.iter().chain(kept_too.iter()) {
+            std::fs::write(root.join("uploads").join(name), name.as_bytes()).unwrap();
+        }
+
+        assert_eq!(registry.discard_orphans().unwrap(), discarded.len());
+        for name in &discarded {
+            assert!(
+                !root.join("uploads").join(name).exists(),
+                "{name} devait être effacé"
+            );
+        }
+        assert!(kept.exists(), "le résultat d'une tâche connue reste");
+        for name in &kept_too {
+            assert!(
+                root.join("uploads").join(name).exists(),
+                "un fichier d'un autre nom reste : {name}"
+            );
+        }
+        assert_eq!(registry.discard_orphans().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

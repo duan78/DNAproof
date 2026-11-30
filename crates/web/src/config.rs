@@ -1,7 +1,7 @@
 //! Configuration du serveur : un fichier TOML, surchargé par des variables d'environnement.
 
 use adn_storage::DatabaseType;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::path::{Path, PathBuf};
 
 /// Taille maximale des fichiers acceptés, par défaut : 25 Mio. Un fichier incompressible donne
@@ -16,6 +16,10 @@ pub struct ServerConfig {
     /// Noms d'hôtes acceptés en plus de la boucle locale, sans port — par exemple le nom public
     /// d'un proxy inverse qui préserve l'en-tête `Host`. Vide : seuls les hôtes de la boucle
     /// locale sont acceptés quand le serveur y est lié ; tous le sont sinon.
+    ///
+    /// Une liste dans le fichier ; des noms séparés par des virgules dans l'environnement, où une
+    /// valeur n'est qu'un texte (`ADN_SERVER__ALLOWED_HOSTS=adn.example.org,autre.example.org`).
+    #[serde(default, deserialize_with = "host_list")]
     pub allowed_hosts: Vec<String>,
     pub port: u16,
     /// Nombre de threads qui servent les requêtes.
@@ -122,8 +126,23 @@ impl AppConfig {
         let name = path
             .to_str()
             .ok_or_else(|| ConfigError("chemin de configuration illisible".to_string()))?;
+        Self::read(config::File::with_name(name).required(false))
+    }
+
+    /// Lit le fichier `path`, qui doit exister. Un chemin donné en argument n'est jamais
+    /// remplacé en silence par les valeurs par défaut : introuvable, ou d'un format inconnu, il
+    /// arrête le démarrage. Il est pris tel quel — `prod` ne désigne pas `prod.toml`.
+    pub fn load_file(path: &Path) -> Result<Self, ConfigError> {
+        Self::read(config::File::from(path))
+    }
+
+    fn read<U>(file: config::File<config::FileSourceFile, U>) -> Result<Self, ConfigError>
+    where
+        U: 'static,
+        config::File<config::FileSourceFile, U>: config::Source + Send + Sync,
+    {
         let settings = config::Config::builder()
-            .add_source(config::File::with_name(name).required(false))
+            .add_source(file)
             .add_source(
                 config::Environment::with_prefix("ADN")
                     .prefix_separator("_")
@@ -207,6 +226,43 @@ impl AppConfig {
 /// Configuration inapplicable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError(pub String);
+
+/// Les noms d'hôtes d'une liste, ou d'un texte où une virgule les sépare.
+///
+/// Dans l'environnement, une valeur est un texte : `ADN_SERVER__ALLOWED_HOSTS` ne peut pas y
+/// être une liste. Les noms vides sont ignorés, comme l'est une valeur vide.
+fn host_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    struct Hosts;
+
+    impl<'de> serde::de::Visitor<'de> for Hosts {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("une liste de noms d'hôtes, ou des noms séparés par des virgules")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Vec<String>, E> {
+            Ok(value
+                .split(',')
+                .map(|host| host.trim().to_string())
+                .filter(|host| !host.is_empty())
+                .collect())
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut sequence: A,
+        ) -> Result<Vec<String>, A::Error> {
+            let mut hosts = Vec::with_capacity(sequence.size_hint().unwrap_or(0));
+            while let Some(host) = sequence.next_element::<String>()? {
+                hosts.push(host);
+            }
+            Ok(hosts)
+        }
+    }
+
+    deserializer.deserialize_any(Hosts)
+}
 
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -315,14 +371,24 @@ format = "json"
     }
 
     #[test]
-    fn a_broken_file_stops_the_server_but_a_missing_one_does_not() {
+    fn a_given_file_must_exist_but_the_default_one_is_optional() {
         let directory = std::env::temp_dir().join(format!("adn-web-config-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let absent = AppConfig::load(&directory.join("absent.toml"));
+        // Régression : un chemin donné en argument, introuvable, démarrait en silence sur les
+        // valeurs par défaut.
+        let missing = AppConfig::load_file(&directory.join("absent.toml"));
 
         let broken = directory.join("broken.toml");
         std::fs::write(&broken, "[server\nport = 1\n").unwrap();
         let refused = AppConfig::load(&broken);
+        let refused_too = AppConfig::load_file(&broken);
+
+        // Un chemin donné est pris tel quel : `production`, sans extension reconnue, est refusé
+        // — il ne désigne pas `production.toml`, et n'est pas ignoré.
+        let bare = directory.join("production");
+        std::fs::write(&bare, "[server]\nport = 9001\n").unwrap();
+        let refused_bare = AppConfig::load_file(&bare);
         std::fs::remove_dir_all(&directory).unwrap();
 
         assert!(
@@ -332,6 +398,59 @@ format = "json"
         assert!(
             refused.is_err(),
             "un fichier illisible doit arrêter le démarrage"
+        );
+        assert!(
+            refused_too.is_err(),
+            "un fichier donné et illisible doit arrêter le démarrage"
+        );
+        let error = missing.unwrap_err();
+        assert!(error.to_string().contains("absent.toml"), "{error}");
+        let error = refused_bare.unwrap_err();
+        assert!(error.to_string().contains("production"), "{error}");
+    }
+
+    #[test]
+    fn allowed_hosts_are_a_list_or_a_comma_separated_text() {
+        // Régression : une variable d'environnement est un texte, et `ADN_SERVER__ALLOWED_HOSTS`
+        // échouait à la désérialisation, quels que soient les noms donnés.
+        let list = AppConfig::from_toml(
+            "[server]\nallowed_hosts = [\"adn.example.org\", \"autre.example.org\"]\n",
+        )
+        .unwrap();
+        let text = AppConfig::from_toml(
+            "[server]\nallowed_hosts = \"adn.example.org, autre.example.org\"\n",
+        )
+        .unwrap();
+        assert_eq!(text, list);
+        assert_eq!(
+            list.server.allowed_hosts,
+            vec!["adn.example.org", "autre.example.org"]
+        );
+        let empty = AppConfig::from_toml("[server]\nallowed_hosts = \"\"\n").unwrap();
+        assert!(empty.server.allowed_hosts.is_empty());
+        // Une liste garde ses noms tels quels : un nom blanc reste une erreur, pas un oubli.
+        assert!(AppConfig::from_toml("[server]\nallowed_hosts = [\" \"]\n").is_err());
+    }
+
+    #[test]
+    fn the_environment_sets_the_allowed_hosts() {
+        // La variable elle-même. Un seul test la règle ; l'autre test qui lit l'environnement ne
+        // dépend pas de sa valeur.
+        std::env::set_var(
+            "ADN_SERVER__ALLOWED_HOSTS",
+            "adn.example.org,autre.example.org",
+        );
+        let directory = std::env::temp_dir().join(format!("adn-web-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let config = AppConfig::load(&directory.join("absent.toml"));
+        std::env::remove_var("ADN_SERVER__ALLOWED_HOSTS");
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        let config = config.unwrap();
+        assert_eq!(
+            config.server.allowed_hosts,
+            vec!["adn.example.org", "autre.example.org"]
         );
     }
 }

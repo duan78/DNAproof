@@ -16,7 +16,7 @@ use routes::{AppState, Limits};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{error, info, Span};
+use tracing::{error, info, warn, Span};
 use tracing_actix_web::{DefaultRootSpanBuilder, RootSpanBuilder, TracingLogger};
 
 /// Gabarits des pages, tous dans le dossier indiqué par la configuration.
@@ -54,6 +54,20 @@ pub async fn serve(mut config: AppConfig) -> Result<(), String> {
     let found = registry.restore().await?;
     if found > 0 {
         info!("{found} archive(s) retrouvée(s) dans la base de données");
+    }
+    // Ce qu'aucune tâche ne désigne plus n'est plus téléchargeable : il ne prend que du disque.
+    match registry.discard_orphans() {
+        Ok(0) => {}
+        Ok(discarded) => {
+            info!(
+                "{discarded} résultat(s) sans tâche effacé(s) de {}",
+                config.server.storage_dir.display()
+            )
+        }
+        Err(error) => warn!(
+            "Résultats sans tâche non effacés de {} : {error}",
+            config.server.storage_dir.display()
+        ),
     }
     sweep_expired(Arc::clone(&registry), config.server.job_retention_minutes);
 
@@ -197,6 +211,21 @@ pub fn config_path(argument: Option<std::ffi::OsString>) -> PathBuf {
     argument.map_or_else(|| PathBuf::from("config.toml"), PathBuf::from)
 }
 
+/// Lit la configuration de démarrage : le fichier donné en argument, qui doit exister ; sans
+/// argument, `config.toml`, facultatif. Rend aussi le chemin lu, pour les messages.
+pub fn load_config(
+    argument: Option<std::ffi::OsString>,
+) -> (PathBuf, Result<config::AppConfig, config::ConfigError>) {
+    let given = argument.is_some();
+    let path = config_path(argument);
+    let loaded = if given {
+        config::AppConfig::load_file(&path)
+    } else {
+        config::AppConfig::load(&path)
+    };
+    (path, loaded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +268,12 @@ mod tests {
             config_path(Some("/etc/adn.toml".into())),
             PathBuf::from("/etc/adn.toml")
         );
+        // Sans argument, un `config.toml` absent n'empêche pas de démarrer ; un fichier donné,
+        // introuvable, l'empêche.
+        assert!(load_config(None).1.is_ok());
+        let (path, missing) = load_config(Some("/etc/adn-absent.toml".into()));
+        assert_eq!(path, PathBuf::from("/etc/adn-absent.toml"));
+        let error = missing.unwrap_err();
+        assert!(error.to_string().contains("adn-absent.toml"), "{error}");
     }
 }

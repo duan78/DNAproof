@@ -24,9 +24,25 @@ suivent la [gestion sémantique](https://semver.org/lang/fr/).
   même position est refusé. Une lecture à une erreur de l'un se rangeait dans l'autre échantillon,
   sans erreur signalée. Tous les index des kits Nextera passent : deux paires sont à deux bases,
   et donnent une paire ambiguë, comme avant.
+- **`adn-web`, configuration** : un fichier donné en argument doit exister — introuvable, le
+  serveur démarrait en silence sur les valeurs par défaut. Et
+  `ADN_SERVER__ALLOWED_HOSTS=adn.example.org,autre.example.org` fonctionne : une variable
+  d'environnement est un texte, et la liste échouait à la désérialisation.
+- **`adn-web`, résultats orphelins** : les fichiers qu'aucune tâche ne désigne sont effacés au
+  démarrage. Sans base de données, chaque redémarrage rendait tout le dossier inaccessible, et
+  rien ne l'effaçait. Les fichiers écrits sont en outre forcés sur le disque avant d'être
+  renommés.
 
 ### Sécurité
 
+- **`adn-web`, requêtes inter-sites** : un `POST` ou un `DELETE` qu'un navigateur déclare venu
+  d'une autre origine (un `Origin` d'un autre hôte, ou `Sec-Fetch-Site: cross-site`) est refusé.
+  Un formulaire `multipart/form-data` part sans pré-vérification CORS : une page visitée pendant
+  que le serveur tourne pouvait y créer des tâches.
+- **`adn-web`, formulaires** : 16 champs texte et 16 Kio de texte au plus. `PayloadConfig` ne
+  borne pas l'extracteur `Multipart` : des dizaines de milliers de champs tenaient des giga-octets
+  en mémoire. La file est jugée avant que le fichier ne soit lu, et son contrôle et le dépôt
+  d'une tâche tiennent au même verrou.
 - **Manifestes forgés** : chaque schéma refuse une archive avant d'allouer ses tableaux quand les
   lectures reconnues sont moins nombreuses que les brins de données. Un manifeste d'une archive de
   200 octets annonçant deux milliards de blocs `fountain` faisait allouer des giga-octets de

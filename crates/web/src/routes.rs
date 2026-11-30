@@ -5,7 +5,7 @@
 
 use actix_files::NamedFile;
 use actix_multipart::Multipart;
-use actix_web::http::{header, StatusCode};
+use actix_web::http::{header, Method, StatusCode};
 use actix_web::{delete, get, post, web, HttpResponse, Responder};
 use actix_web::{CustomizeResponder, Either};
 use adn_core::{Compression, EncodeOptions};
@@ -18,14 +18,18 @@ use std::sync::Arc;
 use tracing::{error, warn};
 use uuid::Uuid;
 
-use crate::jobs::{self, JobKind, JobRegistry, JobStatus, Removal};
+use crate::jobs::{self, Job, JobKind, JobRegistry, JobStatus, Removal};
 use crate::pipeline::{self, DecodeRequest, EncodeRequest, UNNAMED_FILE};
 
 /// Longueur maximale d'un nom de fichier proposé.
 const FILE_NAME_LIMIT: usize = 120;
 
-/// Taille maximale d'un champ texte du formulaire (schéma, compression…).
+/// Taille maximale de l'ensemble des champs texte du formulaire (schéma, compression…). Ils
+/// tiennent en mémoire avant d'être lus : un formulaire n'a pas de taille bornée par lui-même.
 const FIELD_LIMIT: usize = 16 * 1024;
+
+/// Nombre maximal de champs texte d'un formulaire. La page en envoie quatre au plus.
+const MAX_FIELDS: usize = 16;
 
 /// Tâches en attente ou en cours admises, par emplacement de travail. Au-delà, le serveur
 /// refuse la requête plutôt que d'accumuler des fichiers en mémoire.
@@ -120,6 +124,10 @@ fn page(app: &AppState, template: &str, name: &str, title: &str) -> HttpResponse
 
 #[post("/api/encode")]
 pub async fn api_encode(app: web::Data<AppState>, mut payload: Multipart) -> HttpResponse {
+    // La file est jugée avant le fichier : pleine, elle n'a pas à l'absorber.
+    if let Some(refused) = queue_full(&app) {
+        return refused;
+    }
     let upload = match read_upload(&mut payload, app.limits.upload_bytes).await {
         Ok(upload) => upload,
         Err(refused) => return refused,
@@ -134,12 +142,11 @@ pub async fn api_encode(app: web::Data<AppState>, mut payload: Multipart) -> Htt
         Ok(options) => options,
         Err(refused) => return refused,
     };
-    if let Some(refused) = queue_full(&app) {
-        return refused;
-    }
 
     let source_name = upload.file_name.clone();
-    let job = app.jobs.submit(JobKind::Encode, Some(source_name.clone()));
+    let Some(job) = admit(&app, JobKind::Encode, Some(source_name.clone())) else {
+        return queue_refusal();
+    };
     let request = EncodeRequest {
         source_name,
         data: upload.data,
@@ -156,6 +163,10 @@ pub async fn api_encode(app: web::Data<AppState>, mut payload: Multipart) -> Htt
 
 #[post("/api/decode")]
 pub async fn api_decode(app: web::Data<AppState>, mut payload: Multipart) -> HttpResponse {
+    // La file est jugée avant le fichier : pleine, elle n'a pas à l'absorber.
+    if let Some(refused) = queue_full(&app) {
+        return refused;
+    }
     let upload = match read_upload(&mut payload, app.limits.upload_bytes).await {
         Ok(upload) => upload,
         Err(refused) => return refused,
@@ -184,12 +195,11 @@ pub async fn api_decode(app: web::Data<AppState>, mut payload: Multipart) -> Htt
             }
         }
     }
-    if let Some(refused) = queue_full(&app) {
-        return refused;
-    }
 
     let source_name = upload.file_name.clone();
-    let job = app.jobs.submit(JobKind::Decode, Some(source_name.clone()));
+    let Some(job) = admit(&app, JobKind::Decode, Some(source_name.clone())) else {
+        return queue_refusal();
+    };
     let request = DecodeRequest {
         source_name,
         data: upload.data,
@@ -398,11 +408,8 @@ macro_rules! app {
         let policy = $policy;
         ::actix_web::App::new()
             .app_data(state.clone())
-            // Les extracteurs (dont `Multipart`) ont par défaut une limite de 256 Kio : elle doit
-            // couvrir un fichier accepté et l'enveloppe du formulaire.
-            .app_data(::actix_web::web::PayloadConfig::new(
-                state.limits.upload_bytes.saturating_add(64 * 1024),
-            ))
+            // Les formulaires sont bornés dans `read_upload` : l'extracteur `Multipart` lit le
+            // flux brut, et `PayloadConfig` ne le limite pas.
             .service($crate::routes::index)
             .service($crate::routes::encode_page)
             .service($crate::routes::decode_page)
@@ -482,7 +489,18 @@ impl HostPolicy {
     pub fn accepts(&self, host: &str) -> bool {
         // `[::1]` ou `[::1]:8080` pour IPv6, `hôte:port` ou `hôte` sinon.
         let name = match host.find(']') {
-            Some(end) => &host[..=end],
+            Some(end) => {
+                // Après le crochet fermant, un port ou rien : `[::1]autre.example` ne dit pas
+                // que la requête vise la boucle locale.
+                let rest = &host[end + 1..];
+                let port = rest.strip_prefix(':').is_some_and(|port| {
+                    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                });
+                if !rest.is_empty() && !port {
+                    return false;
+                }
+                &host[..=end]
+            }
             None => host.rsplit_once(':').map_or(host, |(name, _)| name),
         };
         if crate::is_loopback(name) {
@@ -501,7 +519,8 @@ impl HostPolicy {
 }
 
 /// Intergiciel ajouté par [`app!`](crate::app) : refuse les requêtes dont l'hôte n'est pas
-/// accepté par `policy`.
+/// accepté par `policy`, et, pour celles qui changent l'état, les requêtes qu'un navigateur dit
+/// venues d'une autre origine.
 pub async fn guard_local(
     request: actix_web::dev::ServiceRequest,
     next: actix_web::middleware::Next<actix_web::body::BoxBody>,
@@ -512,13 +531,65 @@ pub async fn guard_local(
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    if policy.accepts(host) {
-        return next.call(request).await;
+    if !policy.accepts(host) {
+        let shown = if host.is_empty() { "absent" } else { host };
+        warn!("Requête refusée : l'hôte demandé est « {shown} »");
+        return Ok(request
+            .into_response(HttpResponse::Forbidden().json(json!({ "error": "hôte refusé" }))));
     }
-    let shown = if host.is_empty() { "absent" } else { host };
-    warn!("Requête refusée : l'hôte demandé est « {shown} »");
-    let refused = HttpResponse::Forbidden().json(json!({ "error": "hôte refusé" }));
-    Ok(request.into_response(refused))
+    // Les requêtes qui changent l'état. Lire est déjà l'affaire de la politique des hôtes.
+    let changes_state = request.method() == Method::POST || request.method() == Method::DELETE;
+    if changes_state && cross_site(request.headers()) {
+        warn!(
+            "Requête {} {} refusée : un navigateur la dit venue d'une autre origine",
+            request.method(),
+            request.path()
+        );
+        return Ok(request.into_response(
+            HttpResponse::Forbidden().json(json!({ "error": "requête inter-site refusée" })),
+        ));
+    }
+    next.call(request).await
+}
+
+/// Vrai si un navigateur dit que la requête vient d'une autre origine.
+///
+/// Sans CORS, un site tiers ne lit pas les réponses du serveur ; mais un formulaire
+/// `multipart/form-data` s'envoie sans pré-vérification : une page visitée pendant qu'`adn-web`
+/// tourne sur la machine pouvait y créer des tâches. Les requêtes qui changent l'état exigent
+/// donc que l'origine déclarée soit celle de la requête. Un client hors navigateur n'envoie ni
+/// `Origin` ni `Sec-Fetch-Site` : il passe.
+fn cross_site(headers: &header::HeaderMap) -> bool {
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"cross-site"))
+    {
+        return true;
+    }
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return false;
+    };
+    // L'autorité d'une origine (`hôte:port`, sans le schéma ni le chemin), comparée à celle de
+    // l'en-tête `Host`. Un proxy inverse qui préserve `Host` est déjà exigé.
+    let authority = |value: &header::HeaderValue| {
+        value.to_str().ok().map(|text| {
+            text.split_once("://")
+                .map_or(text, |(_, rest)| rest)
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+        })
+    };
+    match (
+        authority(origin),
+        headers.get(header::HOST).and_then(authority),
+    ) {
+        (Some(origin), Some(host)) => origin != host,
+        // Une origine illisible, ou « null » — celle d'un cadre isolé —, n'est pas celle du serveur.
+        _ => true,
+    }
 }
 
 // Formulaires
@@ -531,8 +602,10 @@ struct Upload {
     fields: Vec<(String, String)>,
 }
 
-/// Lit un formulaire multipart entier. Il tient en mémoire : la taille des fichiers est bornée
-/// par `limit`.
+/// Lit un formulaire multipart entier. Il tient en mémoire : la taille du fichier est bornée par
+/// `limit`, et les champs texte par leur nombre et par leur taille cumulée. Un formulaire n'a
+/// pas de taille bornée par lui-même : l'extracteur `Multipart` lit le flux brut, sans tenir
+/// compte de `PayloadConfig`.
 // Une réponse d'erreur ne voyage qu'une fois, à l'échec : la boxer ne gagnerait rien.
 #[allow(clippy::result_large_err)]
 async fn read_upload(payload: &mut Multipart, limit: usize) -> Result<Upload, HttpResponse> {
@@ -542,6 +615,7 @@ async fn read_upload(payload: &mut Multipart, limit: usize) -> Result<Upload, Ht
         fields: Vec::new(),
     };
     let mut files = 0;
+    let mut text_bytes = 0usize;
     while let Some(item) = payload.next().await {
         let mut field = item.map_err(|error| {
             warn!("Formulaire illisible : {error}");
@@ -561,28 +635,33 @@ async fn read_upload(payload: &mut Multipart, limit: usize) -> Result<Upload, Ht
             (name, file_name)
         };
         let is_file = !file_name.is_empty();
-        let cap = if is_file { limit } else { FIELD_LIMIT };
+        if !is_file && upload.fields.len() >= MAX_FIELDS {
+            return Err(refusal(
+                StatusCode::BAD_REQUEST,
+                format!("trop de champs : {MAX_FIELDS} au plus"),
+            ));
+        }
         let mut data = Vec::new();
         while let Some(chunk) = field.next().await {
             let chunk = chunk.map_err(|error| {
                 warn!("Formulaire interrompu : {error}");
                 refusal(StatusCode::BAD_REQUEST, "formulaire interrompu")
             })?;
-            if data.len() + chunk.len() > cap {
-                return Err(if is_file {
-                    refusal(
+            if is_file {
+                if data.len() + chunk.len() > limit {
+                    return Err(refusal(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         format!(
                             "fichier trop volumineux : la limite est de {} ({limit} octets)",
                             human_bytes(limit as u64)
                         ),
-                    )
-                } else {
-                    refusal(
-                        StatusCode::BAD_REQUEST,
-                        format!("champ « {name} » trop long"),
-                    )
-                });
+                    ));
+                }
+            } else if text_bytes + data.len() + chunk.len() > FIELD_LIMIT {
+                return Err(refusal(
+                    StatusCode::BAD_REQUEST,
+                    format!("champ « {name} » trop long"),
+                ));
             }
             data.extend_from_slice(&chunk);
         }
@@ -597,6 +676,7 @@ async fn read_upload(payload: &mut Multipart, limit: usize) -> Result<Upload, Ht
             upload.file_name = file_name;
             upload.data = data;
         } else {
+            text_bytes += data.len();
             upload
                 .fields
                 .push((name, String::from_utf8_lossy(&data).trim().to_string()));
@@ -665,16 +745,36 @@ fn encode_options(fields: &[(String, String)]) -> Result<EncodeOptions, HttpResp
     Ok(options)
 }
 
-/// Refuse une nouvelle tâche si trop d'autres attendent déjà.
+/// Refuse d'emblée une nouvelle tâche si trop d'autres attendent déjà : la file est jugée avant
+/// que le formulaire ne soit lu. [`admit`] décide au dépôt, lui.
 fn queue_full(app: &AppState) -> Option<HttpResponse> {
     let pending = app.jobs.pending();
-    (pending >= app.limits.concurrent_jobs * QUEUE_PER_WORKER).then(|| {
+    (pending >= queue_capacity(app)).then(|| {
         warn!("File pleine : {pending} tâches en attente");
-        refusal(
-            StatusCode::TOO_MANY_REQUESTS,
-            "trop de tâches en attente : réessayer dans un instant",
-        )
+        queue_refusal()
     })
+}
+
+/// Tâches en attente ou en cours admises.
+fn queue_capacity(app: &AppState) -> usize {
+    app.limits.concurrent_jobs * QUEUE_PER_WORKER
+}
+
+/// Dépose une tâche si la file n'est pas pleine. Le compte et le dépôt sont d'un seul tenant :
+/// deux requêtes contrôlées ensemble ne passent pas la limite à deux.
+fn admit(app: &AppState, kind: JobKind, source_name: Option<String>) -> Option<Job> {
+    let job = app.jobs.try_submit(kind, source_name, queue_capacity(app));
+    if job.is_none() {
+        warn!("File pleine : tâche refusée au dépôt");
+    }
+    job
+}
+
+fn queue_refusal() -> HttpResponse {
+    refusal(
+        StatusCode::TOO_MANY_REQUESTS,
+        "trop de tâches en attente : réessayer dans un instant",
+    )
 }
 
 fn accepted(job_id: &str) -> HttpResponse {
@@ -952,6 +1052,81 @@ mod tests {
             published.accepts("127.0.0.1"),
             "la boucle locale passe toujours"
         );
+
+        // Après le crochet fermant d'une adresse IPv6, un port ou rien : `[::1]autre.example`
+        // ne dit pas que la requête vise la boucle locale.
+        for accepted in ["[::1]", "[::1]:8080", "[::1]:1"] {
+            assert!(HostPolicy::LOCAL.accepts(accepted), "{accepted}");
+        }
+        for refused in [
+            "[::1]autre.example",
+            "[::1]:",
+            "[::1]:8080x",
+            "[::1] ",
+            "[::1]:8080:90",
+        ] {
+            assert!(!HostPolicy::LOCAL.accepts(refused), "{refused}");
+            assert!(!published.accepts(refused), "{refused}");
+        }
+    }
+
+    #[test]
+    fn cross_site_requests_are_recognised() {
+        let mut headers = header::HeaderMap::new();
+        assert!(
+            !cross_site(&headers),
+            "un client sans en-têtes de navigateur"
+        );
+
+        headers.insert(
+            header::HOST,
+            header::HeaderValue::from_static("127.0.0.1:8080"),
+        );
+        headers.insert(
+            header::ORIGIN,
+            header::HeaderValue::from_static("http://127.0.0.1:8080"),
+        );
+        assert!(!cross_site(&headers), "la page du serveur elle-même");
+        headers.insert(
+            header::ORIGIN,
+            header::HeaderValue::from_static("http://127.0.0.1:8080/encode"),
+        );
+        assert!(
+            !cross_site(&headers),
+            "le chemin d'une origine ne compte pas"
+        );
+        headers.insert(
+            header::HOST,
+            header::HeaderValue::from_static("ADN.Example.ORG:8080"),
+        );
+        headers.insert(
+            header::ORIGIN,
+            header::HeaderValue::from_static("https://adn.example.org:8080"),
+        );
+        assert!(!cross_site(&headers), "ni la casse ni le schéma");
+
+        headers.insert(
+            header::ORIGIN,
+            header::HeaderValue::from_static("http://evil.example:8080"),
+        );
+        assert!(cross_site(&headers), "un autre hôte");
+        headers.insert(
+            header::ORIGIN,
+            header::HeaderValue::from_static("http://adn.example.org"),
+        );
+        assert!(cross_site(&headers), "un autre port");
+        headers.insert(header::ORIGIN, header::HeaderValue::from_static("null"));
+        assert!(cross_site(&headers), "l'origine d'un cadre isolé");
+
+        headers.remove(header::ORIGIN);
+        let fetch_site = header::HeaderName::from_static("sec-fetch-site");
+        headers.insert(
+            fetch_site.clone(),
+            header::HeaderValue::from_static("cross-site"),
+        );
+        assert!(cross_site(&headers));
+        headers.insert(fetch_site, header::HeaderValue::from_static("same-origin"));
+        assert!(!cross_site(&headers));
     }
 
     #[test]

@@ -9,6 +9,7 @@
 host = "127.0.0.1"           # boucle locale ; "0.0.0.0" pour publier derrière un proxy
 # Noms acceptés en plus de la boucle locale, quand un proxy inverse préserve l'en-tête Host :
 # allowed_hosts = ["adn.example.org"]
+# Par environnement, une variable est un texte : ADN_SERVER__ALLOWED_HOSTS=a.example.org,b.example.org
 port = 8080
 workers = 2                  # threads qui servent les requêtes
 upload_limit = 26214400      # 25 Mio, en octets

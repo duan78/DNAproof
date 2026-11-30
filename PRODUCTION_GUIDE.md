@@ -52,11 +52,13 @@ Le serveur lit `config.toml` dans le dossier courant, ou le chemin donné en arg
 adn-web /etc/adn/config.toml
 ```
 
-Sans fichier, les valeurs par défaut s'appliquent. Un fichier illisible, ou qui contient une
-clé inconnue, arrête le démarrage avec un message : un réglage n'est jamais ignoré en silence.
+Sans argument, un `config.toml` absent laisse les valeurs par défaut s'appliquer. Un fichier
+donné en argument, lui, doit exister. Un fichier illisible, ou qui contient une clé inconnue,
+arrête le démarrage avec un message : un réglage n'est jamais ignoré en silence.
 
-Un résultat n'est jamais laissé à moitié écrit : il l'est dans un fichier temporaire, renommé une
-fois complet. Un serveur arrêté en pleine tâche ne laisse donc rien de trompeur derrière lui.
+Un résultat n'est jamais laissé à moitié écrit : il l'est dans un fichier temporaire, forcé sur
+le disque, renommé une fois complet. Un serveur arrêté en pleine tâche ne laisse donc rien de
+trompeur derrière lui ; au démarrage suivant, ce qui n'appartient à aucune tâche est effacé.
 
 ## 5. Configuration
 
@@ -65,7 +67,7 @@ Le fichier `config.toml` livré à la racine du dépôt est documenté ligne à 
 | Clé | Défaut | Rôle |
 |-----|--------|------|
 | `server.host` | `127.0.0.1` | adresse écoutée |
-| `server.allowed_hosts` | `[]` | noms acceptés en plus de la boucle locale |
+| `server.allowed_hosts` | `[]` | noms acceptés en plus de la boucle locale ; par environnement, séparés par des virgules |
 | `server.port` | `8080` | port écouté |
 | `server.workers` | `2` | threads qui servent les requêtes |
 | `server.upload_limit` | `26214400` | taille maximale des fichiers acceptés, en octets (25 Mio) ; un fichier restitué ne la dépasse pas non plus |
@@ -87,6 +89,7 @@ souligné entre la section et la clé) :
 ```sh
 ADN_SERVER__PORT=9000 adn-web
 ADN_DATABASE__ENABLED=true ADN_DATABASE__URL=/var/lib/adn/base.db adn-web
+ADN_SERVER__ALLOWED_HOSTS=adn.example.org,adn2.example.org adn-web
 ```
 
 `RUST_LOG` l'emporte sur `logging.level`, selon la syntaxe d'`env_logger` :
@@ -255,9 +258,17 @@ Ce que fait le serveur, et ce qu'il ne fait pas.
   ne désigne pas la machine elle-même (`127.0.0.1`, `localhost`, `::1`). Un site malveillant ne
   peut pas, en faisant rebinder son domaine vers `127.0.0.1`, lire les résultats comme s'il était
   la page d'origine.
-- **Pas de CORS.** Seules les pages du serveur lisent son API.
+- **Pas de CORS.** Seules les pages du serveur lisent son API — et y écrivent : une requête
+  `POST` ou `DELETE` qu'un navigateur déclare venue d'une autre origine (un `Origin` d'un autre
+  hôte, ou `Sec-Fetch-Site: cross-site`) est refusée (403). Un formulaire `multipart/form-data`
+  part sans pré-vérification CORS : sans cette garde, une page visitée pendant que le serveur
+  tourne pouvait y créer des tâches.
 - **Taille et nombre bornés.** Un fichier dépasse la limite : requête refusée (413). Plus de
-  8 × `max_concurrent_jobs` tâches en attente : requête refusée (429).
+  8 × `max_concurrent_jobs` tâches en attente : requête refusée (429), avant même que le fichier
+  ne soit lu. Un formulaire apporte 16 champs texte et 16 Kio de texte au plus.
+- **Résultats orphelins effacés au démarrage.** Les fichiers du dossier des résultats qu'aucune
+  tâche ne désigne — ceux d'une exécution précédente sans base de données, ceux des décodages,
+  jamais retrouvés — n'étaient plus téléchargeables, et s'accumulaient.
 - **Fichiers restitués en pièces jointes**, avec `X-Content-Type-Options: nosniff` : un fichier
   décodé, d'origine quelconque, n'est jamais interprété comme une page du site.
 - **Noms nettoyés.** Le nom d'un fichier envoyé perd son chemin et ses caractères de contrôle
@@ -300,6 +311,8 @@ ce que le serveur a produit.
 | `configuration inapplicable … unknown field` | une clé est mal orthographiée dans `config.toml` ou dans l'environnement |
 | `base de données indisponible` | la base est activée mais inaccessible ; vérifiez `database.url`, ou désactivez-la |
 | `403 hôte refusé` | la requête arrive avec un `Host` inattendu : ajoutez-le à `server.allowed_hosts` |
+| `403 requête inter-site refusée` | un navigateur déclare une autre origine que l'hôte de la requête : le proxy doit préserver l'en-tête `Host`, ou la requête vient bien d'un autre site |
+| `configuration file … not found` | le chemin donné en argument n'existe pas : un fichier nommé explicitement n'est jamais remplacé par les valeurs par défaut |
 | `413` à l'envoi | le fichier dépasse `server.upload_limit` ; pensez aussi à `client_max_body_size` du proxy |
 | `429 trop de tâches en attente` | la file d'attente est pleine : réessayez, ou augmentez `max_concurrent_jobs` |
 | `500` à la suppression | les fichiers sont effacés, mais pas leur archive en base : voir le journal |
