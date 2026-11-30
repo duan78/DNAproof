@@ -27,12 +27,12 @@ use crate::codec::lt::{
 };
 use crate::codec::manifest::Manifest;
 use crate::codec::rng::{scramble_u32, SeededRng};
+use crate::codec::Tally;
 use crate::constraints::DnaConstraints;
 use crate::error::{DnaError, Result};
 use crate::rs::RsCode;
 use crate::sequence::{bytes_to_dna, dna_to_bytes};
 use rayon::prelude::*;
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 /// Taille de la graine, en octets.
@@ -470,34 +470,21 @@ pub fn encode(
 }
 
 /// Lectures d'une même graine, par statut.
+#[derive(Default)]
 struct SeedEntry {
-    /// Lectures reçues sans erreur : (charge utile, nombre de voix).
-    clean: Vec<([u8; CHUNK_LEN], u32)>,
-    /// Lectures corrigées par la parité : (charge utile, nombre de voix).
-    corrected: Vec<([u8; CHUNK_LEN], u32)>,
+    /// Lectures reçues sans erreur.
+    clean: Tally<[u8; CHUNK_LEN]>,
+    /// Lectures corrigées par la parité.
+    corrected: Tally<[u8; CHUNK_LEN]>,
 }
 
 impl SeedEntry {
-    fn new(payload: [u8; CHUNK_LEN], corrected: bool) -> Self {
-        let entry = Self {
-            clean: Vec::new(),
-            corrected: Vec::new(),
-        };
-        let mut entry = entry;
-        entry.vote(payload, corrected);
-        entry
-    }
-
     /// Compte une lecture, reçue sans erreur ou corrigée par la parité.
     fn vote(&mut self, payload: [u8; CHUNK_LEN], corrected: bool) {
-        let list = if corrected {
-            &mut self.corrected
+        if corrected {
+            self.corrected.vote(payload);
         } else {
-            &mut self.clean
-        };
-        match list.iter_mut().find(|(seen, _)| *seen == payload) {
-            Some((_, votes)) => *votes += 1,
-            None => list.push((payload, 1)),
+            self.clean.vote(payload);
         }
     }
 
@@ -508,18 +495,22 @@ impl SeedEntry {
         // forment un autre mot de code, que la parité ne peut pas distinguer —, mais deux
         // lectures fausses de même graine qui s'accordent, cela n'arrive pas : deux voix
         // concordantes suffisent.
-        if let Some((payload, votes)) = leader(&self.clean) {
+        if let Some((&payload, votes)) = self.clean.leader() {
             return if votes >= 2 {
                 Verdict::Certain(payload)
             } else {
                 Verdict::Likely(payload)
             };
         }
-        // Sans aucune lecture propre, on ne croit les lectures corrigées que si elles s'accordent
-        // toutes, et jamais en mode `trusted_only`.
-        match &self.corrected[..] {
-            [single] if !trusted_only => Verdict::Likely(single.0),
-            _ => Verdict::None,
+        // Sans aucune lecture propre, les lectures corrigées votent de même : celle qui l'emporte
+        // est probable. Une lecture « corrigée » à tort est seule de son avis, et une voix qui
+        // ne l'emporte pas n'est pas retenue. Jamais en mode `trusted_only`.
+        if trusted_only {
+            return Verdict::None;
+        }
+        match self.corrected.leader() {
+            Some((&payload, _)) => Verdict::Likely(payload),
+            None => Verdict::None,
         }
     }
 }
@@ -550,14 +541,6 @@ enum Verdict {
     Likely([u8; CHUNK_LEN]),
     /// Les lectures ne tranchent pas.
     None,
-}
-
-/// La charge utile qui rassemble le plus de voix, et ce nombre, si elle est seule en tête.
-fn leader(votes: &[([u8; CHUNK_LEN], u32)]) -> Option<([u8; CHUNK_LEN], u32)> {
-    let best = votes.iter().map(|(_, count)| *count).max()?;
-    let mut leaders = votes.iter().filter(|(_, count)| *count == best);
-    let (payload, votes) = leaders.next()?;
-    leaders.next().is_none().then_some((*payload, *votes))
 }
 
 /// Décode le corps de l'archive à partir des lectures de données (manifestes exclus).
@@ -622,12 +605,7 @@ pub fn decode(
     //    deux octets de parité, se corrigent vers un bloc faux une fois sur sept).
     let mut droplets: HashMap<u32, SeedEntry> = HashMap::with_capacity(decoded.len());
     for (seed, payload, corrected) in decoded {
-        match droplets.entry(seed) {
-            Entry::Vacant(slot) => {
-                slot.insert(SeedEntry::new(payload, corrected));
-            }
-            Entry::Occupied(mut slot) => slot.get_mut().vote(payload, corrected),
-        }
+        droplets.entry(seed).or_default().vote(payload, corrected);
     }
 
     // 3. Épluchage, par graine croissante : le résultat ne dépend ni de l'ordre d'arrivée des
@@ -890,6 +868,56 @@ mod tests {
         assert_eq!(decoded, body);
         assert_eq!(stats.contested, 0);
         assert_eq!(stats.droplets, oligos.len());
+    }
+
+    #[test]
+    fn corrected_reads_of_a_seed_vote_too() {
+        // Régression : sans lecture propre, les lectures corrigées n'étaient crues que si elles
+        // s'accordent toutes — une seule divergence en annulait neuf concordantes.
+        let body = pseudo_random(20_000);
+        let params = FountainParams::default();
+        let (manifest, oligos) = encode_body(&body, &params);
+        let rs = RsCode::new(params.rs_parity).unwrap();
+        let block = dna_to_bytes(&oligos[0]).unwrap();
+        let seed = u32::from_be_bytes(block[..SEED_LEN].try_into().unwrap());
+
+        // La lecture exacte de la graine, une base de fautive : la parité la corrige, et le
+        // résultat est la vraie charge utile.
+        let mut damaged = block.clone();
+        damaged[SEED_LEN] ^= 0x01;
+        let mut corrected_true = Vec::new();
+        bytes_to_dna(&damaged, &mut corrected_true);
+
+        // Une lecture « corrigée » à tort : un oligo de règle, d'une autre charge utile — c'est
+        // ainsi que se présente une lecture à trois substitutions qui forme un autre mot de
+        // code —, une base de fautive que la parité remet à sa place.
+        let mut payload = [0u8; CHUNK_LEN];
+        payload.copy_from_slice(&block[SEED_LEN..SEED_LEN + CHUNK_LEN]);
+        payload[3] ^= 0xFF;
+        let false_read = oligo_for_droplet(seed, &payload, &rs).unwrap();
+        let mut damaged = dna_to_bytes(&false_read).unwrap();
+        damaged[SEED_LEN] ^= 0x01;
+        let mut corrected_false = Vec::new();
+        bytes_to_dna(&damaged, &mut corrected_false);
+
+        // Sans la lecture sans erreur de la graine : neuf lectures corrigées exactes contre une
+        // fausse. La majorité l'emporte.
+        let mut reads = oligos[1..].to_vec();
+        reads.extend(std::iter::repeat_n(corrected_true, 9));
+        reads.push(corrected_false);
+        let (decoded, stats) = decode_all(&reads, &manifest).unwrap();
+        assert_eq!(decoded, body);
+        assert_eq!(
+            stats.corrected, 10,
+            "les dix lectures sont passées par la parité"
+        );
+        assert_eq!(stats.contested, 0);
+        assert_eq!(stats.droplets, oligos.len());
+
+        // En mode `trusted_only`, une graine sans lecture propre ne compte pas, majorité ou pas.
+        let (_, stats) = decode(&reads, &manifest, true).unwrap();
+        assert_eq!(stats.contested, 1);
+        assert_eq!(stats.droplets, oligos.len() - 1);
     }
 
     #[test]

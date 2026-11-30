@@ -22,12 +22,12 @@
 //! deux erreurs coûtent la place d'un brin manquant.
 
 use crate::codec::rng::{scramble_u24, SeededRng};
+use crate::codec::Tally;
 use crate::constraints::DnaConstraints;
 use crate::error::{DnaError, Result};
 use crate::rs::RsCode;
 use crate::sequence::{bytes_to_dna, dna_to_bytes};
 use rayon::prelude::*;
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -426,12 +426,6 @@ fn is_present(data: &[Option<Box<[u8]>>], parity: &[Option<Box<[u8]>>], offset: 
     }
 }
 
-struct IndexEntry {
-    payload: Box<[u8]>,
-    votes: u32,
-    others: u32,
-}
-
 /// Décode le corps de l'archive à partir des lectures (manifestes non compris).
 pub fn decode(reads: &[Vec<u8>], body_len: usize) -> Result<(Vec<u8>, DecodeStats)> {
     let layout = StrandLayout::for_body(body_len)?;
@@ -458,34 +452,19 @@ pub fn decode(reads: &[Vec<u8>], body_len: usize) -> Result<(Vec<u8>, DecodeStat
     stats.corrected = parsed.iter().filter(|(_, _, fixed)| *fixed > 0).count();
     stats.uncorrectable = sized.len() - parsed.len();
 
-    // 2. Un brin par index ; à égalité ou à la minorité, le brin est écarté.
-    let mut strands: HashMap<u32, IndexEntry> = HashMap::with_capacity(parsed.len());
+    // 2. Un brin par index : les lectures votent. Sans majorité nette, le brin est écarté.
+    let mut strands: HashMap<u32, Tally<Box<[u8]>>> = HashMap::with_capacity(parsed.len());
     for (index, payload, _) in parsed {
-        match strands.entry(index) {
-            Entry::Vacant(slot) => {
-                slot.insert(IndexEntry {
-                    payload,
-                    votes: 1,
-                    others: 0,
-                });
-            }
-            Entry::Occupied(mut slot) => {
-                let entry = slot.get_mut();
-                if entry.payload == payload {
-                    entry.votes += 1;
-                } else {
-                    entry.others += 1;
-                }
-            }
-        }
+        strands.entry(index).or_default().vote(payload);
     }
     let mut slots: Vec<Option<Box<[u8]>>> = vec![None; total];
-    for (index, entry) in strands {
-        if entry.others >= entry.votes {
-            stats.contested += 1;
-        } else {
-            stats.strands += 1;
-            slots[index as usize] = Some(entry.payload);
+    for (index, tally) in strands {
+        match tally.into_leader() {
+            Some((payload, _)) => {
+                stats.strands += 1;
+                slots[index as usize] = Some(payload);
+            }
+            None => stats.contested += 1,
         }
     }
 
@@ -716,22 +695,45 @@ mod tests {
         )
         .unwrap();
 
-        // Égalité : le brin est écarté, puis rétabli par le code externe.
-        let mut reads = oligos.clone();
-        reads.push(forged.clone());
-        let (decoded, stats) = decode(&reads, size).unwrap();
-        assert_eq!(decoded, body);
-        assert_eq!(stats.contested, 1);
-        assert_eq!(stats.strands_repaired, 1);
+        // Égalité : le brin est écarté, puis rétabli par le code externe — dans les deux ordres.
+        for forged_first in [false, true] {
+            let mut reads = oligos.clone();
+            if forged_first {
+                reads.insert(0, forged.clone());
+            } else {
+                reads.push(forged.clone());
+            }
+            let (decoded, stats) = decode(&reads, size).unwrap();
+            assert_eq!(decoded, body, "fausse en tête : {forged_first}");
+            assert_eq!(stats.contested, 1, "fausse en tête : {forged_first}");
+            assert_eq!(stats.strands_repaired, 1, "fausse en tête : {forged_first}");
+        }
 
         // Majorité : la bonne charge utile l'emporte.
         let mut reads = oligos.clone();
         reads.push(oligos[5].clone());
-        reads.push(forged);
+        reads.push(forged.clone());
         let (decoded, stats) = decode(&reads, size).unwrap();
         assert_eq!(decoded, body);
         assert_eq!(stats.contested, 0);
         assert_eq!(stats.blocks_repaired, 0);
+
+        // Régression : neuf lectures exactes contre une fausse. La première lecture vue ne
+        // décidait pas seule : fausse, elle faisait perdre le brin malgré la majorité.
+        for forged_first in [false, true] {
+            let mut reads = oligos.clone();
+            let mut extra: Vec<Vec<u8>> = (0..9).map(|_| oligos[5].clone()).collect();
+            if forged_first {
+                extra.insert(0, forged.clone());
+            } else {
+                extra.push(forged.clone());
+            }
+            reads.extend(extra);
+            let (decoded, stats) = decode(&reads, size).unwrap();
+            assert_eq!(decoded, body, "fausse en tête : {forged_first}");
+            assert_eq!(stats.contested, 0, "fausse en tête : {forged_first}");
+            assert_eq!(stats.blocks_repaired, 0, "fausse en tête : {forged_first}");
+        }
     }
 
     /// Une lecture « corrigée » à tort par le code interne : même index, parité interne valide,

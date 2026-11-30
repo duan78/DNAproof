@@ -195,7 +195,7 @@ Par défaut la parité compte 2 octets, comme dans l'article : l'oligo fait 38 o
    voix l'emporte ; à égalité, la goutte est écartée. Ce vote n'est pas une précaution vaine : la
    distance minimale du code vaut 3, et trois substitutions bien placées forment un autre mot de
    code, que la parité reçoit comme exact. Sans aucune lecture sans erreur, les lectures
-   corrigées ne comptent que si elles s'accordent toutes.
+   corrigées votent de même, et la goutte n'est que probable.
 
 ### Décodage
 
@@ -205,8 +205,8 @@ qui rassemble le plus de voix l'emporte ; une égalité écarte la goutte.
 - Une goutte est **certaine** dès que deux lectures concordent : deux lectures fausses de même
   graine qui s'accordent, cela n'arrive pas.
 - Avec une seule lecture, elle n'est que **probable**.
-- Sans aucune lecture reçue sans erreur, les lectures corrigées ne comptent que si elles
-  s'accordent toutes : la goutte est probable.
+- Sans aucune lecture reçue sans erreur, les lectures corrigées votent de même : la charge utile
+  qui rassemble le plus de voix l'emporte, et la goutte n'est que probable.
 
 **2. La résolution.** Les gouttes sont « épluchées » : une goutte de degré 1 révèle son bloc, qui
 est soustrait des autres gouttes qui le mélangent, et ainsi de suite jusqu'à ce que tous les
@@ -319,9 +319,9 @@ Si la lecture directe échoue, les 36 variantes du nonce à une base près sont 
 nucléotides, 3 remplacements chacun). Les lectures dont l'index dépasse celui de l'archive sont
 écartées.
 
-Les lectures d'un même index doivent s'accorder sur la charge utile. Si les lectures discordantes
-sont au moins aussi nombreuses que les concordantes, le brin est écarté : le code externe le
-répare, s'il en a la capacité.
+Les lectures d'un même index votent : la charge utile qui rassemble le plus de voix l'emporte,
+quel que soit l'ordre d'arrivée. À égalité, le brin est écarté : le code externe le répare, s'il
+en a la capacité.
 
 ### Taille maximale
 
@@ -524,8 +524,9 @@ motif tel que `2 · erreurs + effacements ≤ 92`.
 2. **Nonce.** Si le nonce lu ne donne pas un mot de code qui le confirme — il est erroné, ou son
    trimère a été écarté —, les autres nonces sont essayés.
 3. L'index, lu dans le mot de code corrigé, doit être dans l'archive.
-4. Les lectures d'un même index doivent s'accorder sur la charge utile ; à égalité ou à la
-   minorité, le brin est écarté et le code externe le répare, s'il en a la capacité.
+4. Les lectures d'un même index votent : la charge utile qui rassemble le plus de voix l'emporte,
+   quel que soit l'ordre d'arrivée. À égalité, le brin est écarté et le code externe le répare,
+   s'il en a la capacité.
 
 ### Paramètres
 

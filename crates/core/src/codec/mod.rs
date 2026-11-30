@@ -22,6 +22,7 @@ use crate::checksum::sha256;
 use crate::constraints::{DnaConstraints, DEFAULT_GC};
 use crate::envelope::{self, Compression};
 use crate::error::{DnaError, Result};
+use std::cmp::Ordering;
 
 /// Noms des schémas retirés, qui ne mettaient pas en œuvre ce que leur nom annonçait.
 pub const RETIRED_SCHEMES: [&str; 3] = ["adaptive", "base3", "ultimate"];
@@ -660,6 +661,78 @@ where
     })
 }
 
+/// Lectures d'un même brin, ou d'une même goutte, qui votent entre plusieurs messages.
+///
+/// Le message de tête et ses voix tiennent en ligne, sans allocation ; un message rival n'en
+/// demande qu'à sa première voix. Le décompte ne dépend pas de l'ordre des lectures.
+pub(crate) struct Tally<T> {
+    leader: Option<(T, usize)>,
+    rivals: Vec<(T, usize)>,
+}
+
+impl<T> Default for Tally<T> {
+    fn default() -> Self {
+        Self {
+            leader: None,
+            rivals: Vec::new(),
+        }
+    }
+}
+
+impl<T: PartialEq> Tally<T> {
+    /// Compte une lecture.
+    pub(crate) fn vote(&mut self, message: T) {
+        match &mut self.leader {
+            None => self.leader = Some((message, 1)),
+            Some((first, votes)) if *first == message => *votes += 1,
+            Some(_) => match self.rivals.iter_mut().find(|(seen, _)| *seen == message) {
+                Some((_, votes)) => *votes += 1,
+                None => self.rivals.push((message, 1)),
+            },
+        }
+    }
+
+    /// Le message qui rassemble le plus de voix, et ce nombre, s'il est seul en tête.
+    pub(crate) fn leader(&self) -> Option<(&T, usize)> {
+        let (first, votes) = self.leader.as_ref()?;
+        let (mut best, mut tied) = ((first, *votes), false);
+        for (message, votes) in &self.rivals {
+            match votes.cmp(&best.1) {
+                Ordering::Greater => {
+                    best = (message, *votes);
+                    tied = false;
+                }
+                Ordering::Equal => tied = true,
+                Ordering::Less => {}
+            }
+        }
+        (!tied).then_some(best)
+    }
+
+    /// Les voix qui ne vont pas au message en tête ; `None` s'il n'y en a pas un seul.
+    pub(crate) fn minority(&self) -> Option<usize> {
+        let (_, ahead) = self.leader()?;
+        let first = self.leader.as_ref().map_or(0, |(_, votes)| *votes);
+        let rivals: usize = self.rivals.iter().map(|(_, votes)| votes).sum();
+        Some(first + rivals - ahead)
+    }
+
+    /// Comme [`Tally::leader`], et livre le message en tête.
+    pub(crate) fn into_leader(mut self) -> Option<(T, usize)> {
+        let ahead = self.leader()?.1;
+        if self
+            .leader
+            .as_ref()
+            .is_some_and(|(_, votes)| *votes == ahead)
+        {
+            self.leader
+        } else {
+            let rank = self.rivals.iter().position(|(_, votes)| *votes == ahead)?;
+            Some(self.rivals.swap_remove(rank))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,6 +740,92 @@ mod tests {
     use crate::codec::fountain::FountainParams;
     use crate::rs::RsCode;
     use crate::sequence::{bytes_to_dna, dna_to_bytes};
+
+    /// Tous les ordres d'arrivée possibles d'un multiset de lectures.
+    fn orders(messages: &[i32]) -> Vec<Vec<i32>> {
+        fn build(remaining: &[i32], prefix: &mut Vec<i32>, out: &mut Vec<Vec<i32>>) {
+            if remaining.is_empty() {
+                out.push(prefix.clone());
+                return;
+            }
+            for (rank, &message) in remaining.iter().enumerate() {
+                if remaining[..rank].contains(&message) {
+                    continue;
+                }
+                let mut rest = remaining.to_vec();
+                rest.swap_remove(rank);
+                prefix.push(message);
+                build(&rest, prefix, out);
+                prefix.pop();
+            }
+        }
+        let mut out = Vec::new();
+        build(messages, &mut Vec::new(), &mut out);
+        out
+    }
+
+    #[test]
+    fn votes_are_counted_whatever_their_order() {
+        // Régression : le premier message vu gardait la place, et tout autre lecture, même
+        // minoritaire, faisait perdre le brin.
+        type Case = (&'static [i32], Option<(i32, usize)>, Option<usize>);
+        let cases: &[Case] = &[
+            (&[0, 0, 1], Some((0, 2)), Some(1)),
+            (&[1, 0, 0], Some((0, 2)), Some(1)),
+            (&[0, 0, 0, 1, 2], Some((0, 3)), Some(2)),
+            (&[0, 0, 1, 1, 2], None, None),
+            (&[0, 1], None, None),
+            (&[0, 1, 1], Some((1, 2)), Some(1)),
+            (&[0, 1, 2], None, None),
+            (&[0, 2, 2], Some((2, 2)), Some(1)),
+        ];
+        for (messages, outcome, minority) in cases {
+            let permutations = orders(messages);
+            assert!(!permutations.is_empty());
+            for order in permutations {
+                let mut tally = Tally::default();
+                for &message in &order {
+                    tally.vote(message);
+                }
+                assert_eq!(
+                    tally.leader().map(|(&message, votes)| (message, votes)),
+                    *outcome,
+                    "ordre {order:?}"
+                );
+                assert_eq!(tally.minority(), *minority, "ordre {order:?}");
+                assert_eq!(tally.into_leader(), *outcome, "ordre {order:?}");
+            }
+        }
+
+        // Neuf voix contre une : le sens de l'affaire. La première lecture vue ne décide pas.
+        for order in [
+            vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        ] {
+            let mut tally = Tally::default();
+            for &message in &order {
+                tally.vote(message);
+            }
+            assert_eq!(tally.into_leader(), Some((0, 9)), "ordre {order:?}");
+        }
+    }
+
+    #[test]
+    fn minority_counts_the_votes_outside_the_leader() {
+        let mut tally = Tally::default();
+        assert_eq!(tally.minority(), None, "aucune voix");
+        for read in [7, 7, 7, 9, 9] {
+            tally.vote(read);
+        }
+        assert_eq!(tally.leader(), Some((&7, 3)));
+        assert_eq!(tally.minority(), Some(2));
+        tally.vote(9);
+        assert_eq!(tally.leader(), None, "à égalité, personne");
+        assert_eq!(tally.minority(), None);
+        tally.vote(9);
+        assert_eq!(tally.minority(), Some(3));
+        assert_eq!(tally.into_leader(), Some((9, 4)));
+    }
 
     fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
         let mut rng = rng::SeededRng::new(seed, 3);

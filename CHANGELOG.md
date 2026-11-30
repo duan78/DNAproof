@@ -3,6 +3,17 @@
 Le format retenu est celui de [Keep a Changelog](https://keepachangelog.com/fr/), et les versions
 suivent la [gestion sémantique](https://semver.org/lang/fr/).
 
+## [Non publié]
+
+### Corrigé
+
+- **Vote des lectures d'un même brin** (`strands`, `grass`, `hedges`, et lectures corrigées de
+  `fountain`) : la charge utile qui rassemble le plus de voix l'emporte, quel que soit l'ordre
+  d'arrivée. La première lecture vue gardait la place : une lecture « corrigée » à tort arrivée en
+  tête faisait perdre le brin malgré une majorité de neuf voix contre une, et un troisième
+  message écartait un brin `hedges` même à huit voix contre une et une. Le brin perdu était
+  rétabli par le code externe, aux dépens de sa capacité.
+
 ## [0.2.0] — 2026-11-23
 
 Cette version réécrit le format d'archive, le décodeur, la simulation, la ligne de commande et le

@@ -12,8 +12,8 @@
 //!   bloc retrouve jusqu'à 32 de ses brins, quel que soit leur rang.
 //!
 //! Un brin porte son index en tête, protégé par le sel : une lecture dont l'index est mal décodé
-//! échoue, elle ne se range jamais sous un autre brin. Les lectures d'un même brin doivent
-//! concorder ; la moindre divergence écarte le brin, que le code externe restitue.
+//! échoue, elle ne se range jamais sous un autre brin. Les lectures d'un même brin votent : le
+//! message le plus voté l'emporte, et à égalité le brin est écarté, que le code externe restitue.
 //!
 //! | rendement | motif | brin | bits | charge utile | erreurs par base, des trois sortes |
 //! |-----------|-------|------|------|--------------|-------------------------------------|
@@ -30,6 +30,7 @@
 
 use crate::checksum::crc32;
 use crate::codec::manifest::{Manifest, SchemeId, FORMAT_VERSION};
+use crate::codec::Tally;
 use crate::envelope::Compression;
 use crate::error::{DnaError, Result};
 use crate::hedges::{
@@ -38,8 +39,6 @@ use crate::hedges::{
 use crate::rs::RsCode;
 use crate::sequence::bytes_to_dna;
 use rayon::prelude::*;
-use std::cmp::Ordering;
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 /// Hypothèses au plus par essai de la première passe de lecture d'un manifeste : de quoi lire
@@ -166,7 +165,8 @@ pub struct DecodeStats {
     pub uncorrectable: usize,
     /// Brins connus après le code interne.
     pub strands: usize,
-    /// Brins écartés : leurs lectures se partagent entre deux messages, à égalité.
+    /// Brins écartés : leurs lectures ne donnent pas de message en tête, ou en donnent deux à
+    /// égalité.
     pub contested: usize,
     /// Lectures dont le message a été écarté : les autres lectures du brin en ont rendu un autre,
     /// plus souvent.
@@ -346,12 +346,9 @@ pub fn decode(reads: &[Vec<u8>], body_len: usize, rate: Rate) -> Result<(Vec<u8>
         .flatten()
         .collect();
 
-    // 2. Brin par brin : les lectures votent. Un index hors de l'archive est perdu.
-    let mut known: Vec<Option<Box<[u8]>>> = vec![None; total];
-    let mut votes = vec![0usize; total];
-    // L'autre message en lice pour un brin, et ses voix.
-    let mut rivals: HashMap<usize, (Box<[u8]>, usize)> = HashMap::new();
-    let mut contested = vec![false; total];
+    // 2. Brin par brin : les lectures votent. Le message le plus voté l'emporte ; à égalité, le
+    //    brin est écarté. Un index hors de l'archive est perdu.
+    let mut tallies: HashMap<usize, Tally<Box<[u8]>>> = HashMap::with_capacity(solved.len());
     stats.corrected = solved.iter().filter(|(_, _, errors)| *errors > 0).count();
     let mut kept = 0usize;
     for (index, payload, _) in solved {
@@ -361,49 +358,19 @@ pub fn decode(reads: &[Vec<u8>], body_len: usize, rate: Rate) -> Result<(Vec<u8>
             continue;
         }
         kept += 1;
-        if let Some(leading) = &known[strand] {
-            if leading.as_ref() == payload.as_ref() {
-                votes[strand] += 1;
-                continue;
-            }
-            match rivals.entry(strand) {
-                Entry::Vacant(entry) => {
-                    entry.insert((payload, 1));
-                }
-                Entry::Occupied(mut entry) => {
-                    if entry.get().0.as_ref() == payload.as_ref() {
-                        entry.get_mut().1 += 1;
-                    }
-                    // Un troisième message : on ne choisit pas.
-                    else {
-                        contested[strand] = true;
-                    }
-                }
-            };
-            continue;
-        }
-        known[strand] = Some(payload);
-        votes[strand] = 1;
+        tallies.entry(strand).or_default().vote(payload);
     }
     stats.uncorrectable += reads.len() - kept;
-    // Les voix comptent : la charge utile la plus votée l'emporte ; à égalité, le brin est écarté.
-    for (strand, (rival, rival_votes)) in rivals {
-        match rival_votes.cmp(&votes[strand]) {
-            Ordering::Greater => {
-                stats.outvoted += votes[strand];
-                known[strand] = Some(rival);
-                votes[strand] = rival_votes;
+    let mut known: Vec<Option<Box<[u8]>>> = vec![None; total];
+    for (strand, tally) in tallies {
+        match tally.minority() {
+            Some(minority) => {
+                stats.outvoted += minority;
+                known[strand] = tally.into_leader().map(|(payload, _)| payload);
             }
-            Ordering::Less => stats.outvoted += rival_votes,
-            Ordering::Equal => contested[strand] = true,
+            None => stats.contested += 1,
         }
     }
-    for (strand, slot) in known.iter_mut().enumerate() {
-        if contested[strand] {
-            *slot = None;
-        }
-    }
-    stats.contested = contested.iter().filter(|&&yes| yes).count();
     stats.strands = known.iter().flatten().count();
 
     // 3. Le code externe, bloc par bloc.
@@ -876,15 +843,51 @@ mod tests {
         assert_eq!(stats.strands, oligos.len() - 1);
         assert_eq!(stats.strands_repaired, 1);
 
-        // Trois lectures contre une : la charge utile la plus votée l'emporte.
+        // Trois lectures contre une : la charge utile la plus votée l'emporte, dans les deux
+        // ordres d'arrivée.
+        for forged_first in [false, true] {
+            let mut reads = oligos.clone();
+            if forged_first {
+                reads.insert(0, forged.clone());
+            } else {
+                reads.push(forged.clone());
+            }
+            reads.extend([oligos[40].clone(), oligos[40].clone()]);
+            let (decoded, stats) = decode(&reads, body.len(), rate).unwrap();
+            assert_eq!(decoded, body, "fausse en tête : {forged_first}");
+            assert_eq!(stats.contested, 0, "fausse en tête : {forged_first}");
+            assert_eq!(stats.outvoted, 1, "fausse en tête : {forged_first}");
+            assert_eq!(
+                stats.strands,
+                oligos.len(),
+                "fausse en tête : {forged_first}"
+            );
+            assert_eq!(stats.strands_repaired, 0, "fausse en tête : {forged_first}");
+        }
+
+        // Neuf lectures contre deux messages rivaux : la majorité l'emporte toujours. Régression :
+        // un troisième message écartait le brin, même minoritaire.
+        let other_rival = forge(40, &payload_of(&other[51], rate), rate);
         let mut reads = oligos.clone();
-        reads.extend([forged, oligos[40].clone(), oligos[40].clone()]);
+        reads.extend(std::iter::repeat_n(oligos[40].clone(), 8));
+        reads.extend([forged.clone(), other_rival.clone()]);
         let (decoded, stats) = decode(&reads, body.len(), rate).unwrap();
         assert_eq!(decoded, body);
         assert_eq!(stats.contested, 0);
-        assert_eq!(stats.outvoted, 1);
+        assert_eq!(stats.outvoted, 2);
         assert_eq!(stats.strands, oligos.len());
         assert_eq!(stats.strands_repaired, 0);
+
+        // Deux messages rivaux, une voix chacun, et aucune lecture exacte : personne ne l'emporte.
+        let mut reads = oligos.clone();
+        reads[40] = forged;
+        reads.push(other_rival);
+        let (decoded, stats) = decode(&reads, body.len(), rate).unwrap();
+        assert_eq!(decoded, body);
+        assert_eq!(stats.contested, 1);
+        assert_eq!(stats.outvoted, 0);
+        assert_eq!(stats.strands, oligos.len() - 1);
+        assert_eq!(stats.strands_repaired, 1);
 
         // Des lectures qui concordent ne font pas un désaccord.
         let mut reads = oligos.clone();
