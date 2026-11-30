@@ -13,6 +13,11 @@ suivent la [gestion sémantique](https://semver.org/lang/fr/).
   tête faisait perdre le brin malgré une majorité de neuf voix contre une, et un troisième
   message écartait un brin `hedges` même à huit voix contre une et une. Le brin perdu était
   rétabli par le code externe, aux dépens de sa capacité.
+- **`adn demux`** : `erreurs_index` est compté dans le rapport JSON. Il valait toujours 0.
+- **Bibliothèques d'index** : un index à une base du complément inversé d'un autre index de la
+  même position est refusé. Une lecture à une erreur de l'un se rangeait dans l'autre échantillon,
+  sans erreur signalée. Tous les index des kits Nextera passent : deux paires sont à deux bases,
+  et donnent une paire ambiguë, comme avant.
 
 ## [0.2.0] — 2026-11-23
 

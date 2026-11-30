@@ -105,7 +105,9 @@ Pour que l'erreur ne puisse pas confondre deux échantillons, une bibliothèque 
 construction :
 
 - deux index d'une même position diffèrent d'au moins **trois bases** ;
-- aucun n'est le complément inversé d'un autre ;
+- aucun n'est le complément inversé d'un autre, ni à une base du complément inversé d'un autre :
+  une lecture à une erreur de l'un serait plus proche du complément inversé de l'autre, et se
+  rangerait dans son échantillon sans que rien ne le signale ;
 - ils ont même longueur à une même position ; les noms d'échantillons sont uniques ; l'index i5
   est présent partout ou nulle part.
 

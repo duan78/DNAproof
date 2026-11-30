@@ -95,6 +95,14 @@ pub const READ_THROUGH: &[u8] = b"CTGTCTCTTATACACATCT";
 
 /// Deux index d'une même position diffèrent d'au moins ce nombre de bases.
 pub const MIN_INDEX_DISTANCE: usize = 3;
+/// Un index s'écarte d'au moins ce nombre de bases du complément inversé d'un autre index de la
+/// même position.
+///
+/// Les index se lisent dans les deux sens. À une base du complément inversé d'un autre, une
+/// lecture à une erreur de l'un en est plus proche que de sa propre index : elle se range dans
+/// l'autre échantillon, sans que rien ne le signale. À deux bases, elle en est aussi loin que de
+/// la sienne : la paire est ambiguë.
+pub const MIN_FLIPPED_DISTANCE: usize = 2;
 /// Longueur minimale d'un index.
 pub const MIN_INDEX_LEN: usize = 4;
 /// Longueur maximale d'un index.
@@ -246,8 +254,10 @@ impl Library {
     /// Vérifie les échantillons et leurs index.
     ///
     /// Deux index d'une même position diffèrent d'au moins trois bases : une erreur ne les
-    /// confond pas. Et aucun n'est le complément inversé d'un autre : les index étant comparés
-    /// dans les deux sens de lecture, une lecture exacte resterait sinon entre deux échantillons.
+    /// confond pas. Et aucun n'est le complément inversé d'un autre, ni à une base du complément
+    /// inversé d'un autre : les index étant comparés dans les deux sens de lecture, une lecture
+    /// exacte resterait sinon entre deux échantillons, et une lecture à une erreur se rangerait
+    /// dans l'autre sans le signaler.
     /// Les noms sont uniques ; les index d'une même position ont même longueur ; l'index i5 est
     /// présent partout ou nulle part.
     pub fn new(mut samples: Vec<Sample>) -> Result<Self> {
@@ -306,6 +316,14 @@ impl Library {
                         return Err(invalid(format!(
                             "index {position} : {} est le complément inversé de {} ; selon le \
                              sens de lecture, une lecture exacte les confondrait",
+                            index.name, theirs.name
+                        )));
+                    }
+                    if flipped < MIN_FLIPPED_DISTANCE {
+                        return Err(invalid(format!(
+                            "index {position} : {} est à une base du complément inversé de {} ; \
+                             selon le sens de lecture, une lecture erronée de l'un se rangerait \
+                             dans l'autre",
                             index.name, theirs.name
                         )));
                     }
@@ -503,6 +521,8 @@ pub fn trim_after_insert(read: &[u8]) -> &[u8] {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InsertReads {
     pub sample: usize,
+    /// Erreurs comptées dans les index qui ont rangé la paire.
+    pub index_mismatches: usize,
     pub r1: Vec<u8>,
     pub r2: Vec<u8>,
     /// La lecture 2 s'est arrêtée dans l'insert : elle n'en donnait que la fin, et `r2` est vide.
@@ -526,7 +546,7 @@ pub enum Placement {
 /// schéma ne lit : elle est vide aussi, et [`InsertReads::r2_partial`] le dit.
 pub fn place(library: &Library, r1: &[u8], r2: &[u8], i7: &[u8], i5: Option<&[u8]>) -> Placement {
     match library.demultiplex(i7, i5) {
-        Assignment::Sample { sample, .. } => {
+        Assignment::Sample { sample, mismatches } => {
             let r1 = trim_after_insert(r1);
             let flipped = reverse_complement(r2);
             let flipped = trim_after_insert(&flipped);
@@ -538,6 +558,7 @@ pub fn place(library: &Library, r1: &[u8], r2: &[u8], i7: &[u8], i5: Option<&[u8
             let r2_partial = start == 0 && r2.len() < r1.len();
             Placement::Sample(InsertReads {
                 sample,
+                index_mismatches: mismatches,
                 r1: r1.to_vec(),
                 r2: if r2_partial { Vec::new() } else { r2.to_vec() },
                 r2_partial,
@@ -690,7 +711,7 @@ mod tests {
         assert!(Index::nextera_i5("N509").is_none());
         assert!(Index::nextera_i7("S501").is_none());
         // Deux index d'un même kit s'écartent d'au moins trois bases : une erreur ne les confond
-        // pas. Et aucun n'est le complément inversé d'un autre.
+        // pas. Et chacun s'écarte d'au moins deux bases du complément inversé des autres.
         for table in [NEXTERA_I7.as_slice(), NEXTERA_I5.as_slice()] {
             let indexes: Vec<Index> = table
                 .iter()
@@ -700,10 +721,27 @@ mod tests {
                 for second in &indexes {
                     if first.name != second.name {
                         assert!(differences(&first.bases, &second.bases) >= MIN_INDEX_DISTANCE);
-                        assert!(differences(&flip(&first.bases), &second.bases) > 0);
+                        assert!(
+                            differences(&flip(&first.bases), &second.bases) >= MIN_FLIPPED_DISTANCE,
+                            "{} / {}",
+                            first.name,
+                            second.name
+                        );
                     }
                 }
             }
+        }
+        // Le kit entier forme une bibliothèque valide, à chaque position.
+        for table in [NEXTERA_I7.as_slice(), NEXTERA_I5.as_slice()] {
+            let samples: Vec<Sample> = table
+                .iter()
+                .map(|(name, bases)| Sample {
+                    name: (*name).to_string(),
+                    i5: None,
+                    i7: Index::new(*name, bases).unwrap(),
+                })
+                .collect();
+            assert!(Library::new(samples).is_ok());
         }
         // Dans l'autre sens de lecture, en revanche, deux paires du kit ne sont qu'à deux bases :
         // la bibliothèque les admet, et une lecture équidistante des deux reste sans réponse.
@@ -787,6 +825,40 @@ mod tests {
             err.to_string()
                 .contains("i7 : c-i7 est le complément inversé de a-i7"),
             "{err}"
+        );
+        // À une base du complément inversé de l'autre : la bibliothèque est refusée. Sans cette
+        // règle, la lecture de l'index de l'un à une erreur serait plus proche du complément
+        // inversé de l'autre, et s'y rangerait, sans erreur signalée.
+        let neighbours = || {
+            vec![
+                Sample {
+                    name: "a".to_string(),
+                    i5: None,
+                    i7: Index::new("a-i7".to_string(), "AAAAAACC").unwrap(),
+                },
+                Sample {
+                    name: "b".to_string(),
+                    i5: None,
+                    i7: Index::new("b-i7".to_string(), "GGTTTTTA").unwrap(),
+                },
+            ]
+        };
+        let err = Library::new(neighbours()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("i7 : b-i7 est à une base du complément inversé de a-i7"),
+            "{err}"
+        );
+        let careless = Library {
+            samples: neighbours(),
+        };
+        assert_eq!(
+            careless.demultiplex(b"GGTTTTTT", None),
+            Assignment::Sample {
+                sample: 0,
+                mismatches: 0
+            },
+            "l'index b lu avec une erreur : rangé dans a, sans une erreur signalée"
         );
         // Mêmes index, autre nom.
         let err = Library::new(vec![
@@ -1213,6 +1285,7 @@ mod tests {
             placed(),
             InsertReads {
                 sample: 0,
+                index_mismatches: 0,
                 r1: insert.to_vec(),
                 r2: insert.to_vec(),
                 r2_partial: false,

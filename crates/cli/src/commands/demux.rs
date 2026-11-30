@@ -150,6 +150,7 @@ pub fn demultiplex(
             Placement::Sample(reads) => {
                 let counts = &mut report.echantillons[reads.sample];
                 counts.paires += 1;
+                counts.erreurs_index += reads.index_mismatches;
                 if reads.r1.len() < pair.r1.len() {
                     report.coupees_r1 += 1;
                 }
@@ -453,5 +454,43 @@ mod tests {
         assert!(declared(&["N701+N501".parse().unwrap()]).is_ok());
         assert_eq!(accord(1, "paire", "paires"), "1 paire");
         assert_eq!(accord(1000, "paire", "paires"), "1\u{202F}000 paires");
+    }
+
+    #[test]
+    fn index_errors_are_counted_per_sample() {
+        // Régression : le compte était sérialisé dans le rapport, et restait à zéro.
+        let library = adn_core::Library::new(vec![
+            adn_core::Sample {
+                name: "a".into(),
+                i7: crate::commands::index("TAAGGCGA").unwrap(),
+                i5: None,
+            },
+            adn_core::Sample {
+                name: "b".into(),
+                i7: crate::commands::index("CGTACTAG").unwrap(),
+                i5: None,
+            },
+        ])
+        .unwrap();
+        let pair = |id: &'static str, i7: &'static [u8]| RawPair {
+            id,
+            r1: b"ACGT",
+            r2: b"ACGT",
+            i7,
+            i5: None,
+            origin: None,
+        };
+        let pairs = [
+            pair("exact", b"CGTACTAG"),
+            pair("une erreur", b"TAAGGCGT"),
+            pair("l'autre sens", b"TCGCCTTA"),
+            pair("inconnue", b"ACGTACGT"),
+        ];
+        let report = demultiplex(&library, &pairs, &mut |_, _, _| Ok(())).unwrap();
+        assert_eq!(report.echantillons[0].erreurs_index, 1);
+        assert_eq!(report.echantillons[0].paires, 2);
+        assert_eq!(report.echantillons[1].erreurs_index, 0);
+        assert_eq!(report.echantillons[1].paires, 1);
+        assert_eq!(report.inconnues, 1);
     }
 }
