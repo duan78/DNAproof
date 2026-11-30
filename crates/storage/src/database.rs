@@ -3,13 +3,21 @@
 //! Les deux bases sont pilotées par le même code, avec les mêmes requêtes à paramètres
 //! numérotés (`$1`, `$2`…), que SQLite accepte comme PostgreSQL.
 
+use crate::repository::{BATCH_SIZE, POSTGRES_BATCH_SIZE};
 use sqlx::postgres::{PgPoolOptions, Postgres};
 use sqlx::sqlite::{Sqlite, SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::Pool;
+use std::fmt::Write as _;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
+use uuid::Uuid;
+
+use crate::StorageError;
+
+/// Combien de temps une écriture attend que la base SQLite soit libre.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Base de données utilisée.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -112,7 +120,12 @@ impl DatabaseManager {
                 let options = SqliteConnectOptions::from_str(&sqlite_url(connection))?
                     .create_if_missing(true)
                     .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                    .synchronous(sqlx::sqlite::SqliteSynchronous::Normal);
+                    .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+                    // SQLite n'admet qu'un rédacteur à la fois : deux tâches qui archivent de
+                    // front, une suppression pendant une écriture. Le second attend, au lieu
+                    // d'échouer — et l'archivage d'une grosse archive prend plus de cinq secondes,
+                    // le délai par défaut.
+                    .busy_timeout(BUSY_TIMEOUT);
                 // Une base en mémoire est privée à chaque connexion : le pool est limité à
                 // une, pour que toutes les requêtes voient les mêmes données. sqlx ne crée
                 // pas le fichier sans `create_if_missing`.
@@ -226,19 +239,20 @@ impl From<i64> for Argument {
     }
 }
 
-/// Lie les arguments à la requête.
-fn bind<'q, 'e, DB: sqlx::Database>(
+/// Lie les arguments à la requête. Le texte est lié par emprunt : les chaînes d'un lot ne sont
+/// pas recopiées une deuxième fois.
+fn bind<'q, DB: sqlx::Database>(
     sql: impl sqlx::SqlSafeStr,
-    arguments: &[Argument],
+    arguments: &'q [Argument],
 ) -> sqlx::query::Query<'q, DB, <DB as sqlx::Database>::Arguments>
 where
-    String: sqlx::Encode<'e, DB> + sqlx::Type<DB>,
-    i64: sqlx::Encode<'e, DB> + sqlx::Type<DB>,
+    &'q str: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
+    i64: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
 {
     let mut query = sqlx::query(sql);
     for argument in arguments {
         query = match argument {
-            Argument::Text(text) => query.bind(text.clone()),
+            Argument::Text(text) => query.bind(text.as_str()),
             Argument::Int(value) => query.bind(*value),
         };
     }
@@ -266,11 +280,11 @@ impl RowsAffected for sqlx::postgres::PgQueryResult {
 pub(crate) async fn execute<'a, DB>(
     executor: impl sqlx::Executor<'a, Database = DB>,
     sql: impl sqlx::SqlSafeStr,
-    arguments: &[Argument],
+    arguments: &'a [Argument],
 ) -> crate::Result<u64>
 where
     DB: sqlx::Database,
-    String: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+    &'a str: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
     i64: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
     <DB as sqlx::Database>::Arguments: sqlx::IntoArguments<DB>,
     <DB as sqlx::Database>::QueryResult: RowsAffected,
@@ -287,18 +301,119 @@ where
 pub(crate) async fn fetch<'a, DB, T>(
     executor: impl sqlx::Executor<'a, Database = DB>,
     sql: impl sqlx::SqlSafeStr,
-    arguments: &[Argument],
+    arguments: &'a [Argument],
     convert: impl for<'r> Fn(&'r <DB as sqlx::Database>::Row) -> crate::Result<T>,
 ) -> crate::Result<Vec<T>>
 where
     DB: sqlx::Database,
-    String: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+    &'a str: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
     i64: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
     <DB as sqlx::Database>::Arguments: sqlx::IntoArguments<DB>,
 {
     let rows: Vec<<DB as sqlx::Database>::Row> =
         bind::<DB>(sql, arguments).fetch_all(executor).await?;
     rows.iter().map(convert).collect()
+}
+
+/// Une ligne de `sequences` à insérer : l'oligo, et son rang dans l'archive.
+pub struct SequenceRow<'a> {
+    pub sequence: &'a str,
+    pub position: usize,
+}
+
+/// Contenu de la colonne `metadata`, héritée du format 0.1 : les mêmes informations que les
+/// colonnes `archive` et `position`, en JSON.
+#[derive(serde::Serialize)]
+struct Metadata<'a> {
+    archive: &'a str,
+    position: usize,
+}
+
+/// Ce qu'un lot d'insertion garde pour le suivant. Après le premier lot, plus rien n'est alloué.
+#[derive(Default)]
+pub struct SequenceBuffers {
+    uuids: Vec<String>,
+    metadata: Vec<Vec<u8>>,
+}
+
+/// Écrit les lignes d'une archive d'une seule requête : un identifiant et une date pour chacune.
+/// Les identifiants et les métadonnées sont composés dans les tampons de `buffers`.
+async fn insert_sequences<'e, 'a, DB>(
+    executor: impl sqlx::Executor<'e, Database = DB>,
+    archive: &'a str,
+    now: &'a str,
+    rows: &'a [SequenceRow<'a>],
+    buffers: &'a mut SequenceBuffers,
+) -> crate::Result<u64>
+where
+    'a: 'e,
+    DB: sqlx::Database,
+    &'a str: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+    i64: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+    <DB as sqlx::Database>::Arguments: sqlx::IntoArguments<DB>,
+    <DB as sqlx::Database>::QueryResult: RowsAffected,
+{
+    // `$1`…`$7` pour la première ligne, `$8`…`$14` pour la suivante, et ainsi de suite.
+    let mut sql = String::with_capacity(76 * rows.len() + 130);
+    sql.push_str(
+        "INSERT INTO sequences \
+         (uuid, sequence_data, metadata, created_at, updated_at, archive, position) VALUES ",
+    );
+    for rank in 0..rows.len() {
+        if rank > 0 {
+            sql.push_str(", ");
+        }
+        let first = 7 * rank + 1;
+        write!(
+            sql,
+            "(${first}, ${}, ${}, ${}, ${}, ${}, ${})",
+            first + 1,
+            first + 2,
+            first + 3,
+            first + 4,
+            first + 5,
+            first + 6
+        )
+        .expect("écrire dans une chaîne en mémoire");
+    }
+
+    // Les tampons d'abord, les emprunts ensuite : la requête les garde jusqu'à son exécution.
+    buffers.uuids.resize_with(rows.len(), String::new);
+    buffers.metadata.resize_with(rows.len(), Vec::new);
+    for ((row, uuid), metadata) in rows
+        .iter()
+        .zip(&mut buffers.uuids)
+        .zip(&mut buffers.metadata)
+    {
+        let fresh = Uuid::new_v4();
+        uuid.clear();
+        uuid.push_str(fresh.as_hyphenated().encode_lower(&mut [0u8; 36]));
+        metadata.clear();
+        serde_json::to_writer(
+            metadata,
+            &Metadata {
+                archive,
+                position: row.position,
+            },
+        )
+        .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+    }
+
+    // Une requête construite à la main : elle est sûre, ses seuls paramètres sont liés.
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+    for ((row, uuid), metadata) in rows.iter().zip(&buffers.uuids).zip(&buffers.metadata) {
+        // Le JSON que serde écrit est de l'UTF-8.
+        let metadata = std::str::from_utf8(metadata).expect("du JSON est de l'UTF-8");
+        query = query
+            .bind(uuid.as_str())
+            .bind(row.sequence)
+            .bind(metadata)
+            .bind(now)
+            .bind(now)
+            .bind(archive)
+            .bind(row.position as i64);
+    }
+    Ok(query.execute(executor).await?.affected())
 }
 
 impl DatabasePool {
@@ -310,6 +425,14 @@ impl DatabasePool {
         arguments: &[Argument],
     ) -> crate::Result<u64> {
         on_pool!(self, executor => execute(executor, sql, arguments).await)
+    }
+
+    /// Vérifie que la base répond, sans rien lire d'autre.
+    pub async fn ping(&self) -> crate::Result<()> {
+        on_pool!(self, executor => {
+            sqlx::query("SELECT 1").execute(executor).await?;
+            Ok(())
+        })
     }
 
     /// Ouvre une transaction.
@@ -337,6 +460,32 @@ impl Transaction<'_> {
         match self {
             Transaction::Sqlite(transaction) => execute(&mut **transaction, sql, arguments).await,
             Transaction::Postgres(transaction) => execute(&mut **transaction, sql, arguments).await,
+        }
+    }
+
+    /// Lignes d'oligos par requête d'insertion, selon la base.
+    pub fn batch_size(&self) -> usize {
+        match self {
+            Transaction::Sqlite(_) => BATCH_SIZE,
+            Transaction::Postgres(_) => POSTGRES_BATCH_SIZE,
+        }
+    }
+
+    /// Écrit des lignes de `sequences` pour l'archive `archive`, datées de `now` ([`SequenceRow`]).
+    pub async fn insert_sequences<'a>(
+        &mut self,
+        archive: &'a str,
+        now: &'a str,
+        rows: &'a [SequenceRow<'a>],
+        buffers: &'a mut SequenceBuffers,
+    ) -> crate::Result<u64> {
+        match self {
+            Transaction::Sqlite(transaction) => {
+                insert_sequences(&mut **transaction, archive, now, rows, buffers).await
+            }
+            Transaction::Postgres(transaction) => {
+                insert_sequences(&mut **transaction, archive, now, rows, buffers).await
+            }
         }
     }
 

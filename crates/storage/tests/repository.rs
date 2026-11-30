@@ -368,6 +368,68 @@ async fn a_file_database_survives_a_restart_and_repeated_migrations() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
+#[tokio::test]
+async fn a_writer_waits_for_the_base_to_be_free() {
+    // Régression : SQLite n'admet qu'un rédacteur à la fois, et le délai d'attente par défaut
+    // était de cinq secondes. L'archivage d'une grosse archive en dépasse : la seconde écriture
+    // échouait — « database is locked » — et la tâche du serveur avec elle.
+    let directory =
+        std::env::temp_dir().join(format!("adn-storage-test-wait-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("créer le dossier de test");
+    let path = directory.join("base.db");
+    let path = path.to_str().expect("chemin en UTF-8").to_string();
+    let _ = std::fs::remove_file(&path);
+    let pool = repository(DatabaseConfig::sqlite(path)).await;
+    let repository = repository_on(&pool);
+
+    // Un rédacteur tient la base six secondes.
+    let holder = Arc::clone(&pool);
+    let held = tokio::spawn(async move {
+        let mut transaction = holder.begin().await.expect("ouvrir une transaction");
+        transaction
+            .execute(
+                "INSERT INTO archives (id, file_name, sha256, scheme, stats, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[
+                    "tenue.fa".into(),
+                    "tenue.txt".into(),
+                    "ab".into(),
+                    "fountain".into(),
+                    "{}".into(),
+                    "2026-01-01T00:00:00+00:00".into(),
+                ],
+            )
+            .await
+            .expect("prendre le verrou d'écriture");
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        transaction.commit().await.expect("valider");
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let started = std::time::Instant::now();
+    let written = repository
+        .save_archive(&info("a.fa"), &sequences(5))
+        .await
+        .expect("écrire en attendant que la base soit libre");
+    held.await.expect("le rédacteur finit");
+    assert_eq!(written, 5);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(5),
+        "l'écriture a attendu : {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        repository
+            .archive_sequences("a.fa")
+            .await
+            .expect("lire")
+            .len(),
+        5
+    );
+    repository.ping().await.expect("la base répond");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
 /// Base PostgreSQL de test : `STORAGE_TEST_DATABASE_URL=postgres://…`. Elle doit être vierge, ou ne
 /// contenir que les archives de test (`test-archive-adn*`), qui sont supprimées au départ.
 #[tokio::test]
@@ -445,4 +507,21 @@ async fn postgres_stores_the_same_way() {
         .await
         .expect("lire")
         .is_empty());
+
+    // Plusieurs lots : mille oligos par requête, sur PostgreSQL.
+    repository.ping().await.expect("la base répond");
+    const LONG: &str = "test-archive-adn-longue";
+    repository.delete_archive(LONG).await.expect("nettoyer");
+    repository
+        .save_archive(&info(LONG), &sequences(1_200))
+        .await
+        .expect("écrire");
+    let read = repository.archive_sequences(LONG).await.expect("lire");
+    assert_eq!(read.len(), 1_200);
+    assert_eq!(read[0], "ACGT0".as_bytes());
+    assert_eq!(read[1_050], "ACGT1050".as_bytes());
+    assert_eq!(
+        repository.delete_archive(LONG).await.expect("supprimer"),
+        1_200
+    );
 }

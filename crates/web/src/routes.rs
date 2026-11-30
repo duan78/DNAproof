@@ -341,7 +341,9 @@ pub async fn health(app: web::Data<AppState>) -> HttpResponse {
     let mut database = json!({ "enabled": false });
     let mut healthy = true;
     if let Some(repository) = app.jobs.database() {
-        match repository.count().await {
+        // Interrogée toutes les trente secondes : elle demande si la base répond, pas combien
+        // d'oligos elle garde — un dénombrement parcourait toute la table.
+        match repository.ping().await {
             Ok(_) => database = json!({ "enabled": true, "state": "ok" }),
             Err(error) => {
                 database =

@@ -232,7 +232,10 @@ url = "/var/lib/adn/base.db"
 ```
 
 Le fichier doit être dans un dossier accessible en écriture au serveur ; SQLite y crée aussi deux
-fichiers annexes (`-wal` et `-shm`).
+fichiers annexes (`-wal` et `-shm`). SQLite n'admet qu'un rédacteur à la fois : une écriture qui
+en trouve une autre en cours attend jusqu'à trente secondes — de quoi laisser finir l'archivage
+d'une grosse archive pendant qu'une autre tâche archive ou qu'un résultat est supprimé —, puis
+échoue (`database is locked`).
 
 ### PostgreSQL
 
@@ -296,7 +299,8 @@ ce que le serveur a produit.
 ## 10. Supervision
 
 - `GET /health` répond `200` avec l'état de la base de données, ou `503` si elle est activée et ne
-  répond plus. C'est le contrôle fait par l'image Docker toutes les 30 secondes.
+  répond plus. C'est le contrôle fait par l'image Docker toutes les 30 secondes : il demande si la
+  base répond, sans rien dénombrer.
 - `GET /api/stats` rend le nombre de tâches par état, les limites en vigueur et le bilan de la
   base.
 - Les requêtes sont journalisées sur la sortie d'erreur ; `/health` n'y figure pas, pour ne pas

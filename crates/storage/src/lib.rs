@@ -8,7 +8,8 @@ pub mod error;
 pub mod repository;
 
 pub use database::{
-    Argument, DatabaseConfig, DatabaseManager, DatabasePool, DatabaseType, Transaction,
+    Argument, DatabaseConfig, DatabaseManager, DatabasePool, DatabaseType, SequenceBuffers,
+    SequenceRow, Transaction,
 };
 pub use error::{Result, StorageError};
 pub use repository::{Archive, ArchiveInfo, Inventory, SequenceRepository, StoredOligo};

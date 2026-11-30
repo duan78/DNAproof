@@ -1,17 +1,18 @@
 //! Conservation des archives : oligos rangés par archive, par lots, dans une transaction.
 
 use crate::database::on_pool;
-use crate::{Argument, DatabasePool, Result, StorageError};
+use crate::{Argument, DatabasePool, Result, SequenceBuffers, SequenceRow, StorageError};
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::fmt::Write as _;
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// Oligos par requête d'insertion. Sept paramètres par ligne : la limite de SQLite (999
-/// paramètres) est respectée avec de la marge.
+/// Oligos par requête d'insertion, sur SQLite. Sept paramètres par ligne : la limite de SQLite
+/// (999 paramètres) est respectée avec de la marge.
 pub const BATCH_SIZE: usize = 100;
+/// Oligos par requête d'insertion, sur PostgreSQL, qui admet 65 535 paramètres : un aller-retour
+/// de moins par paquet de lignes.
+pub const POSTGRES_BATCH_SIZE: usize = 1000;
 
 /// Archive à conserver.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,14 +60,6 @@ pub struct StoredOligo {
     pub position: usize,
 }
 
-/// Contenu de la colonne `metadata`, héritée du format 0.1 : les mêmes informations que les
-/// colonnes `archive` et `position`, en JSON.
-#[derive(Serialize, Deserialize)]
-struct Metadata<'a> {
-    archive: &'a str,
-    position: usize,
-}
-
 /// Accès aux archives.
 #[derive(Clone)]
 pub struct SequenceRepository {
@@ -77,6 +70,11 @@ impl SequenceRepository {
     /// Travaille sur le pool donné.
     pub fn new(pool: Arc<DatabasePool>) -> Self {
         Self { pool }
+    }
+
+    /// Vérifie que la base répond, sans rien lire d'autre.
+    pub async fn ping(&self) -> Result<()> {
+        self.pool.ping().await
     }
 
     /// Conserve les oligos d'une archive, dans l'ordre. Rend le nombre d'oligos rangés.
@@ -105,12 +103,12 @@ impl SequenceRepository {
             ));
         }
         // Tout est vérifié avant la première écriture : un oligo refusé ne doit pas laisser
-        // une archive à moitié rangée.
-        let texts = sequences
+        // une archive à moitié rangée. Les séquences sont lues sur place, sans copie.
+        let texts: Vec<&str> = sequences
             .iter()
             .map(|sequence| {
                 std::str::from_utf8(sequence)
-                    .map(|text| text.trim().to_string())
+                    .map(|text| text.trim())
                     .map_err(|_| {
                         StorageError::ConfigError(
                             "les séquences doivent être du texte (A, C, G, T)".to_string(),
@@ -145,47 +143,23 @@ impl SequenceRepository {
                 ],
             )
             .await?;
-        for (batch_rank, batch) in texts.chunks(BATCH_SIZE).enumerate() {
-            // `$1`…`$7` pour la première ligne, `$8`…`$14` pour la suivante, et ainsi de suite.
-            let mut sql = String::with_capacity(170 * batch.len() + 130);
-            sql.push_str(
-                "INSERT INTO sequences \
-                 (uuid, sequence_data, metadata, created_at, updated_at, archive, position) VALUES ",
+        // Les tampons passent d'un lot à l'autre : après le premier, plus rien n'est alloué.
+        let batch_size = transaction.batch_size();
+        let mut buffers = SequenceBuffers::default();
+        let mut rows = Vec::with_capacity(batch_size);
+        for (rank, batch) in texts.chunks(batch_size).enumerate() {
+            rows.clear();
+            rows.extend(
+                batch
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, sequence)| SequenceRow {
+                        sequence,
+                        position: rank * batch_size + offset,
+                    }),
             );
-            let mut arguments: Vec<Argument> = Vec::with_capacity(7 * batch.len());
-            for (rank, text) in batch.iter().enumerate() {
-                if rank > 0 {
-                    sql.push_str(", ");
-                }
-                let first = 7 * rank + 1;
-                write!(
-                    sql,
-                    "(${first}, ${}, ${}, ${}, ${}, ${}, ${})",
-                    first + 1,
-                    first + 2,
-                    first + 3,
-                    first + 4,
-                    first + 5,
-                    first + 6
-                )
-                .expect("écrire dans une chaîne en mémoire");
-
-                let position = batch_rank * BATCH_SIZE + rank;
-                let metadata = serde_json::to_string(&Metadata {
-                    archive: id,
-                    position,
-                })
-                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                arguments.push(Uuid::new_v4().to_string().into());
-                arguments.push(text.as_str().into());
-                arguments.push(metadata.into());
-                arguments.push(now.as_str().into());
-                arguments.push(now.as_str().into());
-                arguments.push(id.into());
-                arguments.push((position as i64).into());
-            }
             transaction
-                .execute(sqlx::AssertSqlSafe(sql), &arguments)
+                .insert_sequences(id, &now, &rows, &mut buffers)
                 .await?;
         }
         transaction.commit().await?;
@@ -333,5 +307,7 @@ impl SequenceRepository {
     }
 }
 
-/// Un lot tient dans la limite de paramètres de SQLite (999 par requête).
+/// Un lot tient dans la limite de paramètres de sa base : 999 par requête sur SQLite, 65 535
+/// sur PostgreSQL.
 const _: () = assert!(BATCH_SIZE * 7 <= 999);
+const _: () = assert!(POSTGRES_BATCH_SIZE * 7 <= 65_535);

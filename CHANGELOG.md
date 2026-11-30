@@ -32,6 +32,20 @@ suivent la [gestion sémantique](https://semver.org/lang/fr/).
   démarrage. Sans base de données, chaque redémarrage rendait tout le dossier inaccessible, et
   rien ne l'effaçait. Les fichiers écrits sont en outre forcés sur le disque avant d'être
   renommés.
+- **`adn-web`, base SQLite** : une écriture qui en trouve une autre en cours attend trente
+  secondes, au lieu de cinq. Deux tâches qui archivent de front, ou une suppression pendant un
+  archivage, faisaient échouer la seconde (`database is locked`) dès que la première durait plus
+  de cinq secondes.
+
+### Modifié
+
+- **`adn-web`** : `/health` demande si la base répond, au lieu de dénombrer ses oligos — un
+  `SELECT COUNT(*)` qui parcourait toute la table toutes les trente secondes.
+- **Archivage en base** : les oligos sont liés à la requête par emprunt, et l'identifiant et la
+  métadonnée de chaque ligne sont composés dans des tampons gardés d'un lot à l'autre. Une
+  archive de 25 Mio compte plus d'un million d'oligos : dix-sept allocations par oligo, dont la
+  moitié en recopies. PostgreSQL reçoit mille lignes par requête (cent sur SQLite, dont la
+  limite est de 999 paramètres).
 
 ### Sécurité
 
