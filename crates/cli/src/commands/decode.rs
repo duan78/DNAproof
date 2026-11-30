@@ -10,6 +10,7 @@ pub(crate) fn run(
     output: Option<PathBuf>,
     algorithm: Option<crate::SchemeArg>,
     expect_sha256: Option<&str>,
+    max_output: Option<u64>,
     out: &Printer,
 ) -> Result<()> {
     let records = crate::commands::read_reads(inputs)?;
@@ -22,6 +23,7 @@ pub(crate) fn run(
     };
     let options = DecodeOptions {
         scheme: algorithm.map(crate::SchemeArg::scheme),
+        max_output_bytes: max_output,
     };
 
     let decoded = decode(crate::commands::sequences(&records), &options)

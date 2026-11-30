@@ -60,6 +60,10 @@ enum Command {
         /// Empreinte SHA-256 attendue du fichier (64 chiffres hexadécimaux)
         #[arg(long)]
         expect_sha256: Option<String>,
+
+        /// Taille maximale du fichier restitué, en octets (par défaut : sans limite)
+        #[arg(long)]
+        max_output: Option<u64>,
     },
 
     /// Vérifie une archive : contraintes, manifeste, décodabilité ; n'écrit rien
@@ -75,6 +79,10 @@ enum Command {
         /// Écrire aussi le fichier reconstitué
         #[arg(short, long)]
         output: Option<PathBuf>,
+
+        /// Taille maximale du fichier reconstitué, en octets (par défaut : sans limite)
+        #[arg(long)]
+        max_output: Option<u64>,
     },
 
     /// Simule la dégradation d'une archive, puis tente de la relire ; ou, avec --library, le
@@ -534,12 +542,21 @@ fn main() -> anyhow::Result<()> {
             output,
             algorithm,
             expect_sha256,
-        } => decode::run(&inputs, output, algorithm, expect_sha256.as_deref(), &out),
+            max_output,
+        } => decode::run(
+            &inputs,
+            output,
+            algorithm,
+            expect_sha256.as_deref(),
+            max_output,
+            &out,
+        ),
         Command::Verify {
             input,
             limits,
             output,
-        } => verify::run(&input, &limits, output, &out),
+            max_output,
+        } => verify::run(&input, &limits, output, max_output, &out),
         Command::Simulate {
             input,
             archive,

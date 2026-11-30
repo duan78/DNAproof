@@ -27,7 +27,7 @@ use crate::codec::lt::{
 };
 use crate::codec::manifest::Manifest;
 use crate::codec::rng::{scramble_u32, SeededRng};
-use crate::codec::Tally;
+use crate::codec::{too_few, Tally};
 use crate::constraints::DnaConstraints;
 use crate::error::{DnaError, Result};
 use crate::rs::RsCode;
@@ -610,10 +610,19 @@ pub fn decode(
 
     // 3. Épluchage, par graine croissante : le résultat ne dépend ni de l'ordre d'arrivée des
     //    lectures ni d'un tableau de hachage.
-    let mut sampler = LayoutSampler::new(k, f64::from(manifest.c), f64::from(manifest.delta))?;
-    let mut indices = Vec::new();
     let mut ordered: Vec<(u32, SeedEntry)> = droplets.into_iter().collect();
     ordered.sort_unstable_by_key(|(seed, _)| *seed);
+    // Une équation par goutte : moins de k gouttes ne résolvent jamais k blocs. L'échantillonneur
+    // est à la mesure de k — des giga-octets pour un manifeste forgé —, et ne se construit qu'une
+    // fois l'archive à portée.
+    if (ordered.len() as u64) < u64::from(k) {
+        return Err(too_few(
+            format!("{} gouttes", ordered.len()),
+            format!("{k} blocs"),
+        ));
+    }
+    let mut sampler = LayoutSampler::new(k, f64::from(manifest.c), f64::from(manifest.delta))?;
+    let mut indices = Vec::new();
     let mut certain: Vec<(u32, [u8; CHUNK_LEN])> = Vec::new();
     let mut likely: Vec<(u32, [u8; CHUNK_LEN])> = Vec::new();
     for (seed, entry) in ordered {
@@ -1068,6 +1077,20 @@ mod tests {
             decode_all(&oligos, &manifest),
             Err(DnaError::UnsupportedFormat(_))
         ));
+    }
+
+    #[test]
+    fn a_forged_huge_archive_is_refused_before_its_tables() {
+        // Régression : un manifeste cohérent annonçant deux milliards de blocs faisait allouer
+        // à l'échantillonneur, pour trois lectures, des giga-octets.
+        let body = pseudo_random(3_000);
+        let params = FountainParams::default();
+        let (mut manifest, oligos) = encode_body(&body, &params);
+        manifest.body_len = 64_000_000_000;
+        manifest.chunks = 2_000_000_000;
+        let err = decode_all(&oligos, &manifest).unwrap_err();
+        assert!(matches!(err, DnaError::InsufficientData(_)), "{err}");
+        assert!(err.to_string().contains("2000000000 blocs"), "{err}");
     }
 
     #[test]

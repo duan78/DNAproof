@@ -857,6 +857,58 @@ async fn a_bad_archive_fails_with_an_explanation() {
 }
 
 #[actix_web::test]
+async fn a_restored_file_above_the_upload_limit_is_refused() {
+    // Régression : la taille décompressée n'avait pas de borne. Un fichier très compressible,
+    // encodé ailleurs, tient dans une archive minuscule, et s'écrivait par giga-octets.
+    let scratch = Scratch::new();
+    let limit = 64 * 1024;
+    let state = state(&scratch, limit, None).await;
+    let app = test::init_service(adn_web::app!(
+        state,
+        &Path::new(CRATE).join("static"),
+        HostPolicy::LOCAL
+    ))
+    .await;
+
+    let zeros = vec![0u8; 1 << 20];
+    let archive = {
+        let encoded = adn_core::encode(&zeros, &adn_core::EncodeOptions::default()).unwrap();
+        assert!(
+            encoded.stats.body_len < 1_000,
+            "un mébioctet de zéros tient en quelques octets"
+        );
+        let mut text = String::new();
+        for oligo in &encoded.oligos {
+            text.push_str(">lecture\n");
+            text.push_str(std::str::from_utf8(oligo).unwrap());
+            text.push('\n');
+        }
+        text
+    };
+    assert!(archive.len() < limit, "{}", archive.len());
+
+    let accepted = post(
+        &app,
+        "/api/decode",
+        Form::new().file("file", "zeros.fasta", archive.as_bytes()),
+    )
+    .await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.text());
+    let id = accepted.json()["job_id"].as_str().unwrap().to_string();
+    let job = finished(&app, &id).await;
+    assert_eq!(job["status"], "failed", "{job}");
+    let error = job["error"].as_str().unwrap();
+    assert!(
+        error.contains("1048576") && error.contains(&limit.to_string()),
+        "{error}"
+    );
+    assert_eq!(
+        get(&app, &format!("/download/{id}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[actix_web::test]
 async fn a_job_can_be_deleted() {
     let scratch = Scratch::new();
     let state = state(&scratch, 25 * 1024 * 1024, None).await;

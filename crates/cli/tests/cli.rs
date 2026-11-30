@@ -245,6 +245,45 @@ fn wrong_expected_hash_is_an_error_and_writes_nothing() {
 }
 
 #[test]
+fn max_output_bounds_the_restored_file() {
+    let sandbox = Sandbox::new("max-output");
+    let data = text(5_000);
+    let input = sandbox.write("f.txt", &data);
+    let archive = sandbox.path("f.fasta");
+    adn(&[
+        "encode",
+        "-i",
+        input.to_str().unwrap(),
+        "-o",
+        archive.to_str().unwrap(),
+    ]);
+    let output = sandbox.path("out.txt");
+    let decode = |max: &str| {
+        adn(&[
+            "decode",
+            "-i",
+            archive.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+            "--max-output",
+            max,
+        ])
+    };
+
+    // Sous la taille du fichier : refusé, rien d'écrit, la taille est annoncée.
+    let refused = decode("4999");
+    assert!(!refused.status.success());
+    assert!(!output.exists(), "aucun fichier ne doit être écrit");
+    let error = stderr(&refused);
+    assert!(error.contains("5000") && error.contains("4999"), "{error}");
+
+    // À la taille exacte : rendu.
+    let accepted = decode("5000");
+    assert!(accepted.status.success(), "{}", stderr(&accepted));
+    assert_eq!(std::fs::read(&output).unwrap(), data);
+}
+
+#[test]
 fn reads_can_be_shuffled_renamed_wrapped_and_lowercased() {
     let sandbox = Sandbox::new("shuffle");
     let data = pseudo_random(4_000, 11);

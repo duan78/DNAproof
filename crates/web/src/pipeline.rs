@@ -33,6 +33,9 @@ pub struct DecodeRequest {
     pub data: Vec<u8>,
     /// Empreinte SHA-256 que doit avoir le fichier restitué.
     pub expected_sha256: Option<[u8; 32]>,
+    /// Taille maximale du fichier restitué, en octets : celle des fichiers que le serveur
+    /// accepte d'archiver.
+    pub max_output_bytes: u64,
 }
 
 /// Encode un fichier et écrit l'archive. Son empreinte SHA-256, embarquée dans l'archive,
@@ -142,6 +145,7 @@ pub fn decode(
         source_name,
         data,
         expected_sha256,
+        max_output_bytes,
     } = request;
 
     registry.set_stage(job_id, "lecture des séquences");
@@ -160,7 +164,11 @@ pub fn decode(
     registry.set_stage(job_id, "décodage");
     let started = Instant::now();
     let reads: Vec<Vec<u8>> = records.into_iter().map(|record| record.sequence).collect();
-    let decoded = adn_core::decode(reads, &DecodeOptions::default())
+    let options = DecodeOptions {
+        max_output_bytes: Some(max_output_bytes),
+        ..DecodeOptions::default()
+    };
+    let decoded = adn_core::decode(reads, &options)
         .map_err(|error| format!("décodage impossible : {error}"))?;
     let decode_seconds = started.elapsed().as_secs_f64();
     let sha256 = adn_core::checksum::hex(&decoded.sha256);

@@ -27,6 +27,7 @@
 //! c'est le vote qui tranche. Une position sans lecture ou mise à égalité arrête le décodage.
 
 use crate::codec::rng::scramble_u32;
+use crate::codec::too_few;
 use crate::error::{DnaError, Result};
 use crate::sequence::{base_to_bits, complement, reverse_complement, BASES};
 use rayon::prelude::*;
@@ -677,9 +678,18 @@ pub fn decode(
         .collect();
     stats.uncorrectable = sized.len() - parsed.len();
     stats.corrected = parsed.iter().filter(|(_, _, located)| *located > 0).count();
+    // Chaque position de l'ADN encodé doit recevoir une voix, et une lecture en couvre au plus
+    // cent : moins de lectures qu'il n'en faut pour couvrir le message, et rien ne peut aboutir.
+    if parsed.len() * SEGMENT_LEN < layout.length {
+        return Err(too_few(
+            format!("{} lectures analysées", parsed.len()),
+            format!("{} positions à couvrir", layout.length),
+        ));
+    }
 
-    // 2. Vote, position par position de l'ADN encodé.
-    let mut counts = vec![[0u16; 4]; layout.length];
+    // 2. Vote, position par position de l'ADN encodé. Trente-deux bits par base : une position
+    //    très couverte ne sature pas, et ne bascule pas sur un compteur revenu à zéro.
+    let mut counts = vec![[0u32; 4]; layout.length];
     let mut seen = vec![false; segments];
     for (segment, bases, _) in &parsed {
         seen[*segment] = true;
@@ -1064,6 +1074,19 @@ mod tests {
         // Chaque lecture conservée a vu sa répétition, et parfois deux (une suite de trois).
         assert!(kept > 1_000);
         assert!(located >= kept, "{kept} {located}");
+    }
+
+    #[test]
+    fn a_heavily_covered_position_keeps_counting() {
+        // Régression : les voix tenaient sur seize bits, et le compteur d'une base repartait à
+        // zéro après 65 535 lectures. Chaque base est lue dans quatre fenêtres : 16 400 copies
+        // de l'archive passent la limite.
+        let body = pseudo_random(20, 29);
+        let (strands, stats) = roundtrip(&body);
+        let layout = SegmentLayout::from_manifest(stats.segments, body.len() as u64).unwrap();
+        let reads: Vec<Vec<u8>> = std::iter::repeat_n(strands, 16_400).flatten().collect();
+        let (decoded, _) = decode(&reads, &layout, 0).unwrap();
+        assert_eq!(decoded, body);
     }
 
     #[test]

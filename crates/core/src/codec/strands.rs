@@ -22,7 +22,7 @@
 //! deux erreurs coûtent la place d'un brin manquant.
 
 use crate::codec::rng::{scramble_u24, SeededRng};
-use crate::codec::Tally;
+use crate::codec::{too_few, Tally};
 use crate::constraints::DnaConstraints;
 use crate::error::{DnaError, Result};
 use crate::rs::RsCode;
@@ -451,6 +451,12 @@ pub fn decode(reads: &[Vec<u8>], body_len: usize) -> Result<(Vec<u8>, DecodeStat
         .collect();
     stats.corrected = parsed.iter().filter(|(_, _, fixed)| *fixed > 0).count();
     stats.uncorrectable = sized.len() - parsed.len();
+    if parsed.len() < layout.data_strands as usize {
+        return Err(too_few(
+            format!("{} lectures analysées", parsed.len()),
+            format!("{} brins de données", layout.data_strands),
+        ));
+    }
 
     // 2. Un brin par index : les lectures votent. Sans majorité nette, le brin est écarté.
     let mut strands: HashMap<u32, Tally<Box<[u8]>>> = HashMap::with_capacity(parsed.len());

@@ -33,6 +33,7 @@
 //! pris à une échelle fixe : le min-sum n'en dépend pas, et les décisions du treillis non plus.
 
 use crate::codec::rng::{scramble_u24, unscramble_u24, SeededRng};
+use crate::codec::too_few;
 use crate::constraints::DnaConstraints;
 use crate::convolutional::{bcjr, encode as convolve, viterbi, TAIL};
 use crate::error::{DnaError, Result};
@@ -625,6 +626,12 @@ pub fn decode(reads: &[Vec<u8>], body_len: usize, parity: usize) -> Result<(Vec<
         .filter(|parsed| (parsed.index as usize) < total)
         .collect();
     stats.uncorrectable = sized.len() - kept.len();
+    if kept.len() < layout.data_strands as usize {
+        return Err(too_few(
+            format!("{} brins reconnus", kept.len()),
+            format!("{} brins de données", layout.data_strands),
+        ));
+    }
 
     // 2. Les rapports s'additionnent brin par brin ; un brin sans lecture reste à zéro.
     let mut soft: Vec<Option<Box<[f32]>>> = vec![None; total];
@@ -828,15 +835,15 @@ mod tests {
     #[test]
     fn fails_loudly_when_the_parity_cannot_cover_the_losses() {
         // 120 brins de données et 6 de parité : garder un brin sur sept. Plus de brins manquent
-        // que la parité n'en a : refusé d'emblée, sans laisser le code rendre un mot au hasard —
-        // un bloc vide, lui, satisferait tous ses contrôles.
+        // que la parité n'en a : refusé d'emblée, avant même la table des brins, sans laisser le
+        // code rendre un mot au hasard — un bloc vide, lui, satisferait tous ses contrôles.
         let body = pseudo_random(13 * 120, 13);
         let oligos = encode_of(&body, 5);
         let kept: Vec<Vec<u8>> = oligos.iter().step_by(7).cloned().collect();
         let err = decode(&kept, body.len(), 5).unwrap_err();
         assert!(
             err.to_string()
-                .contains("108 brins sans lecture sur 126, pour 6 brins de parité"),
+                .contains("18 brins reconnus pour 120 brins de données"),
             "{err}"
         );
 

@@ -68,7 +68,7 @@ Le fichier `config.toml` livré à la racine du dépôt est documenté ligne à 
 | `server.allowed_hosts` | `[]` | noms acceptés en plus de la boucle locale |
 | `server.port` | `8080` | port écouté |
 | `server.workers` | `2` | threads qui servent les requêtes |
-| `server.upload_limit` | `26214400` | taille maximale des fichiers acceptés, en octets (25 Mio) |
+| `server.upload_limit` | `26214400` | taille maximale des fichiers acceptés, en octets (25 Mio) ; un fichier restitué ne la dépasse pas non plus |
 | `server.max_concurrent_jobs` | `2` | encodages et décodages menés de front |
 | `server.job_retention_minutes` | `1440` | conservation des résultats ; `0` pour ne jamais les effacer |
 | `server.storage_dir` | `./uploads` | dossier des résultats |

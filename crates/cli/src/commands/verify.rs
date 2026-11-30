@@ -9,14 +9,16 @@ pub(crate) fn run(
     input: &Path,
     limits: &crate::ConstraintArgs,
     output: Option<PathBuf>,
+    max_output: Option<u64>,
     out: &Printer,
 ) -> Result<()> {
     let constraints = limits.constraints()?;
     let records = crate::commands::read_reads(&[input.to_path_buf()])?;
-    let decoded = decode(
-        crate::commands::sequences(&records),
-        &DecodeOptions::default(),
-    );
+    let options = DecodeOptions {
+        max_output_bytes: max_output,
+        ..DecodeOptions::default()
+    };
+    let decoded = decode(crate::commands::sequences(&records), &options);
     // Le schéma goldman ne garantit pas le GC de ses brins : `verify` ne le lui reproche pas.
     let scheme = decoded.as_ref().ok().map(|decoded| decoded.scheme);
     let gc_guaranteed = scheme.is_none_or(adn_core::Scheme::constrains_gc);

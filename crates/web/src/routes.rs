@@ -194,6 +194,8 @@ pub async fn api_decode(app: web::Data<AppState>, mut payload: Multipart) -> Htt
         source_name,
         data: upload.data,
         expected_sha256,
+        // Le serveur ne restitue que des fichiers qu'il aurait pu archiver.
+        max_output_bytes: app.limits.upload_bytes as u64,
     };
     jobs::launch(Arc::clone(&app.jobs), &job.id, move |registry, id| {
         pipeline::decode(registry, id, request)

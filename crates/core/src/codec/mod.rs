@@ -325,6 +325,12 @@ pub struct Decoded {
 pub struct DecodeOptions {
     /// Force un schéma ; par défaut, c'est le manifeste de l'archive qui le détermine.
     pub scheme: Option<Scheme>,
+    /// Taille maximale du fichier restitué, en octets ; `None`, sans limite.
+    ///
+    /// La compression n'a pas de borne : un fichier de plusieurs giga-octets tient dans une
+    /// archive de quelques oligos. Un serveur qui n'accepte que des fichiers d'une taille donne
+    /// la borne ici, et l'archive est refusée avant le premier octet décompressé.
+    pub max_output_bytes: Option<u64>,
 }
 
 /// Nombre d'oligos manifestes : un dixième des oligos de données, entre 12 et 64.
@@ -650,7 +656,7 @@ where
     stats.reads_bad_length = data_reads.len().saturating_sub(reads_used);
 
     // 4. Enveloppe : CRC, décompression, empreinte SHA-256.
-    let data = envelope::unpack(&body)?;
+    let data = envelope::unpack_with_limit(&body, options.max_output_bytes)?;
     let sha256 = sha256(&data);
     Ok(Decoded {
         data,
@@ -731,6 +737,19 @@ impl<T: PartialEq> Tally<T> {
             Some(self.rivals.swap_remove(rank))
         }
     }
+}
+
+/// L'erreur d'un décodage qui ne peut pas aboutir : moins d'unités reconnues que le manifeste
+/// n'en exige. `found` et `needed` décrivent chacun un nombre et ce qu'il compte.
+///
+/// Les tableaux d'un schéma sont à la mesure du manifeste — des giga-octets pour un manifeste
+/// forgé —, et ils ne se remplissent qu'avec ce que les lectures donnent. Un code externe ne
+/// restitue que sa parité : sans une lecture par brin de données, l'archive est hors de portée,
+/// et le décodage s'arrête ici, avant d'allouer.
+pub(crate) fn too_few(found: impl std::fmt::Display, needed: impl std::fmt::Display) -> DnaError {
+    DnaError::InsufficientData(format!(
+        "{found} pour {needed} : archive trop incomplète, ou manifeste incohérent"
+    ))
 }
 
 #[cfg(test)]
@@ -942,6 +961,7 @@ mod tests {
         let encoded = encode(b"abc", &EncodeOptions::default()).unwrap();
         let options = DecodeOptions {
             scheme: Some(Scheme::Strands),
+            ..DecodeOptions::default()
         };
         assert!(matches!(
             decode(&encoded.oligos, &options),
@@ -949,6 +969,7 @@ mod tests {
         ));
         let options = DecodeOptions {
             scheme: Some(Scheme::Fountain),
+            ..DecodeOptions::default()
         };
         assert!(decode(&encoded.oligos, &options).is_ok());
     }
@@ -1086,6 +1107,147 @@ mod tests {
         assert_eq!(manifest_copies(0), MANIFEST_COPIES_MIN);
         assert_eq!(manifest_copies(2_000), MANIFEST_COPIES_MAX);
         assert_eq!(manifest_copies(200), 20);
+    }
+
+    #[test]
+    fn the_restored_file_respects_the_size_limit() {
+        let data = pseudo_random(10_000, 7);
+        let archive = encode(&data, &EncodeOptions::default()).unwrap();
+        let refused = DecodeOptions {
+            max_output_bytes: Some(9_999),
+            ..DecodeOptions::default()
+        };
+        let err = decode(&archive.oligos, &refused).unwrap_err();
+        assert!(matches!(err, DnaError::UnsupportedFormat(_)), "{err}");
+        assert!(err.to_string().contains("10000"), "{err}");
+        let accepted = DecodeOptions {
+            max_output_bytes: Some(10_000),
+            ..DecodeOptions::default()
+        };
+        assert_eq!(decode(&archive.oligos, &accepted).unwrap().data, data);
+    }
+
+    #[test]
+    fn a_forged_manifest_announcing_a_huge_archive_is_refused_up_front() {
+        use crate::codec::manifest::SchemeId;
+        use crate::hedges::Rate;
+
+        // Régression : un manifeste valide, au CRC exact, annonçait une archive de plusieurs
+        // centaines de méga-octets pour une poignée de lectures. Chaque schéma allouait ses
+        // tableaux à la mesure du manifeste — jusqu'à l'épuisement de la mémoire du serveur.
+        let mib = 1024 * 1024u64;
+        let forged: [(Scheme, manifest::Manifest); 6] = [
+            (
+                Scheme::Fountain,
+                manifest::Manifest {
+                    scheme: SchemeId::Fountain,
+                    rs_parity: fountain::DEFAULT_RS_PARITY as u8,
+                    compression: Compression::Zstd,
+                    body_len: 64_000_000_000,
+                    chunks: 2_000_000_000,
+                    c: 0.1,
+                    delta: 0.05,
+                    file_id: 0,
+                },
+            ),
+            (
+                Scheme::Strands,
+                manifest::Manifest {
+                    scheme: SchemeId::Strands,
+                    rs_parity: strands::INNER_PARITY as u8,
+                    compression: Compression::Zstd,
+                    body_len: 400 * mib,
+                    chunks: 0,
+                    c: 0.0,
+                    delta: 0.0,
+                    file_id: 0,
+                },
+            ),
+            (
+                Scheme::Goldman,
+                manifest::Manifest {
+                    scheme: SchemeId::Goldman,
+                    rs_parity: TWO_BYTE_MANIFEST_PARITY,
+                    compression: Compression::Zstd,
+                    body_len: 1_000_000,
+                    chunks: 500_000,
+                    c: 0.0,
+                    delta: 0.0,
+                    file_id: 0,
+                },
+            ),
+            (
+                Scheme::Grass,
+                manifest::Manifest {
+                    scheme: SchemeId::Grass,
+                    rs_parity: grass::DEFAULT_PARITY as u8,
+                    compression: Compression::Zstd,
+                    body_len: 40 * mib,
+                    chunks: 0,
+                    c: 0.0,
+                    delta: 0.0,
+                    file_id: 0,
+                },
+            ),
+            (
+                Scheme::Ldpc,
+                manifest::Manifest {
+                    scheme: SchemeId::Ldpc,
+                    rs_parity: TWO_BYTE_MANIFEST_PARITY,
+                    compression: Compression::Zstd,
+                    body_len: 50 * mib,
+                    chunks: 0,
+                    c: 0.0,
+                    delta: 0.0,
+                    file_id: ldpc::DEFAULT_PARITY as u8,
+                },
+            ),
+            (
+                Scheme::Hedges,
+                manifest::Manifest {
+                    scheme: SchemeId::Hedges,
+                    rs_parity: 0,
+                    compression: Compression::Zstd,
+                    body_len: 4 * mib,
+                    chunks: 0,
+                    c: 0.0,
+                    delta: 0.0,
+                    file_id: Rate::HALF.code(),
+                },
+            ),
+        ];
+        for (scheme, forged) in forged {
+            let options = EncodeOptions::for_scheme(scheme);
+            let archive = encode(b"une poignee de lectures", &options).unwrap();
+            let copies = archive.stats.manifest_copies;
+            let mut reads: Vec<Vec<u8>> = Vec::new();
+            if scheme == Scheme::Hedges {
+                for copy in 0..copies {
+                    reads.push(hedges::manifest_oligo(&forged, copy as u16));
+                }
+            } else {
+                let rs = RsCode::new(usize::from(forged.rs_parity)).unwrap();
+                for copy in 0..copies {
+                    reads.push(
+                        manifest::oligo(&forged, &rs, &options.constraints, copy as u32 * 997)
+                            .unwrap(),
+                    );
+                }
+            }
+            reads.extend(archive.oligos[copies..].iter().cloned());
+
+            let err = decode(&reads, &DecodeOptions::default()).unwrap_err();
+            assert!(
+                matches!(err, DnaError::InsufficientData(_)),
+                "{}: {err}",
+                scheme.name()
+            );
+            assert!(
+                err.to_string().contains("manifeste incohérent"),
+                "{}: {err}",
+                scheme.name()
+            );
+        }
     }
 
     #[test]

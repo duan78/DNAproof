@@ -29,7 +29,7 @@
 //! défaut, se règle.
 
 use crate::codec::rng::SeededRng;
-use crate::codec::Tally;
+use crate::codec::{too_few, Tally};
 use crate::constraints::DnaConstraints;
 use crate::error::{DnaError, Result};
 use crate::rs47::gf2209::Gf2209;
@@ -696,6 +696,12 @@ pub fn decode(reads: &[Vec<u8>], body_len: usize, parity: usize) -> Result<(Vec<
         .collect();
     stats.corrected = parsed.iter().filter(|(_, _, fixed)| *fixed > 0).count();
     stats.uncorrectable = sized.len() - parsed.len();
+    if parsed.len() < layout.data_strands {
+        return Err(too_few(
+            format!("{} lectures analysées", parsed.len()),
+            format!("{} brins de données", layout.data_strands),
+        ));
+    }
 
     // 2. Un brin par index : les lectures votent. Sans majorité nette, le brin est écarté.
     let mut strands: HashMap<usize, Tally<Box<[Gf47]>>> = HashMap::with_capacity(parsed.len());

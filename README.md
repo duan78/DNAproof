@@ -386,7 +386,9 @@ L'empreinte embarquée dans l'archive correspond.
 
 Le schéma et la compression sont lus dans l'archive. Plusieurs fichiers de lectures se
 concatènent (`--input` se répète). `--expect-sha256` impose l'empreinte du fichier : en cas
-d'écart, rien n'est écrit.
+d'écart, rien n'est écrit. `--max-output` borne la taille du fichier restitué : la compression
+n'en a pas, et un fichier très compressible de plusieurs giga-octets tient dans une archive
+minuscule — une archive d'origine inconnue peut sinon épuiser la mémoire.
 
 `adn verify` contrôle une archive sans rien écrire ; `adn simulate` dégrade une archive (perte,
 substitutions, insertions, suppressions, couverture — dispersées, ou en salves avec

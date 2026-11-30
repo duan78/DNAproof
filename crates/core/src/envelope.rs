@@ -204,7 +204,12 @@ fn decompress(method: Compression, stored: &[u8], original_len: u64) -> Result<V
                     "taux d'extension LZ4 invraisemblable".to_string(),
                 ));
             }
-            let mut out = vec![0u8; original_len as usize];
+            let mut out = vec![
+                0u8;
+                usize::try_from(original_len).map_err(|_| {
+                    DnaError::UnsupportedFormat("fichier reconstitué trop volumineux".to_string())
+                })?
+            ];
             let written = lz4_flex::block::decompress_into(&stored[4..], &mut out)
                 .map_err(|e| DnaError::Integrity(format!("bloc LZ4 illisible: {e}")))?;
             out.truncate(written);
@@ -212,13 +217,19 @@ fn decompress(method: Compression, stored: &[u8], original_len: u64) -> Result<V
         }
         Compression::Zstd => {
             let limit = original_len.saturating_add(1);
-            let decoder = zstd::stream::read::Decoder::new(stored)
-                .map_err(|e| DnaError::Integrity(format!("flux zstd illisible: {e}")))?;
+            let unreadable =
+                |e: std::io::Error| DnaError::Integrity(format!("flux zstd illisible: {e}"));
+            let mut decoder = zstd::stream::read::Decoder::new(stored).map_err(unreadable)?;
+            // La fenêtre d'un flux annonce la mémoire qu'il réclame, et elle ne dépend pas de
+            // la taille décompressée : un fichier de dix giga-octets de zéros tient en quelques
+            // kibioctets. L'archive n'écrit qu'au niveau 3, qui n'ouvre jamais plus de 2 Mio ;
+            // au-delà de 8 Mio, le flux n'est pas de ce format.
+            decoder.window_log_max(23).map_err(unreadable)?;
             let mut out = Vec::new();
             decoder
                 .take(limit)
                 .read_to_end(&mut out)
-                .map_err(|e| DnaError::Integrity(format!("flux zstd illisible: {e}")))?;
+                .map_err(unreadable)?;
             Ok(out)
         }
         Compression::Auto => Err(DnaError::UnsupportedFormat(
@@ -229,7 +240,24 @@ fn decompress(method: Compression, stored: &[u8], original_len: u64) -> Result<V
 
 /// Vérifie l'enveloppe et retourne le fichier original.
 pub fn unpack(body: &[u8]) -> Result<Vec<u8>> {
+    unpack_with_limit(body, None)
+}
+
+/// Comme [`unpack`], sans rendre un fichier de plus de `max_output_bytes` octets (`None` : sans
+/// limite).
+///
+/// La longueur du fichier est annoncée par l'en-tête, et la compression n'a pas de borne : un
+/// fichier très compressible de plusieurs giga-octets tient dans une archive de quelques oligos.
+/// La limite se décide sur l'en-tête, avant le premier octet décompressé.
+pub fn unpack_with_limit(body: &[u8], max_output_bytes: Option<u64>) -> Result<Vec<u8>> {
     let info = inspect(body)?;
+    if info.original_len > max_output_bytes.unwrap_or(u64::MAX) {
+        return Err(DnaError::UnsupportedFormat(format!(
+            "le fichier reconstitué fait {} octets : la limite est de {}",
+            info.original_len,
+            max_output_bytes.unwrap_or(u64::MAX)
+        )));
+    }
     let mut data = decompress(info.compression, &body[HEADER_LEN..], info.original_len)?;
     if data.len() as u64 != info.original_len {
         return Err(DnaError::Integrity(format!(
@@ -350,5 +378,36 @@ mod tests {
         }
         assert!(Compression::from_name("bzip2").is_none());
         assert_eq!(Compression::from_code(255), None);
+    }
+
+    #[test]
+    fn a_limit_is_decided_on_the_header_before_decompressing() {
+        // Régression : la longueur décompressée n'avait d'autre borne que l'en-tête. Un flux de
+        // zéros tenait dix giga-octets en quelques kibioctets, CRC et empreinte exacts.
+        let data = vec![0u8; 100_000];
+        for compression in [Compression::Lz4, Compression::Zstd] {
+            let body = pack(&data, compression).unwrap();
+            assert!(
+                body.len() < 1_000,
+                "une archive très compressible : {}",
+                body.len()
+            );
+            for limit in [Some(0), Some(99_999), Some(100_000), None] {
+                let outcome = unpack_with_limit(&body, limit);
+                let accepted = limit.is_none_or(|limit| limit >= data.len() as u64);
+                assert_eq!(
+                    outcome.is_ok(),
+                    accepted,
+                    "{compression:?}, limite {limit:?}"
+                );
+                if let Err(error) = outcome {
+                    assert!(
+                        matches!(error, DnaError::UnsupportedFormat(_))
+                            && error.to_string().contains("100000"),
+                        "{error}"
+                    );
+                }
+            }
+        }
     }
 }

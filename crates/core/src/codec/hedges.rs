@@ -30,7 +30,7 @@
 
 use crate::checksum::crc32;
 use crate::codec::manifest::{Manifest, SchemeId, FORMAT_VERSION};
-use crate::codec::Tally;
+use crate::codec::{too_few, Tally};
 use crate::envelope::Compression;
 use crate::error::{DnaError, Result};
 use crate::hedges::{
@@ -361,6 +361,12 @@ pub fn decode(reads: &[Vec<u8>], body_len: usize, rate: Rate) -> Result<(Vec<u8>
         tallies.entry(strand).or_default().vote(payload);
     }
     stats.uncorrectable += reads.len() - kept;
+    if tallies.len() < layout.data_strands as usize {
+        return Err(too_few(
+            format!("{} brins reconnus", tallies.len()),
+            format!("{} brins de données", layout.data_strands),
+        ));
+    }
     let mut known: Vec<Option<Box<[u8]>>> = vec![None; total];
     for (strand, tally) in tallies {
         match tally.minority() {

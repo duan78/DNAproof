@@ -91,6 +91,11 @@ L'enveloppe est le corps de l'archive, tel qu'il est réparti dans les oligos.
 Le décodage vérifie le magic, la version, la cohérence des longueurs et le CRC-32 avant de
 décompresser, puis l'empreinte SHA-256 du fichier obtenu.
 
+La longueur du fichier est celle qu'annonce l'en-tête, et la compression n'a pas de borne : un
+fichier très compressible tient en quelques octets. Un lecteur qui borne la taille des fichiers
+qu'il restitue refuse l'enveloppe dès l'en-tête, avant de décompresser. C'est ce que fait
+`adn-web`, à `server.upload_limit`, et la ligne de commande avec `--max-output`.
+
 Un fichier vide est une enveloppe de 60 octets ; il occupe quand même un bloc.
 
 ## 5. Manifeste
@@ -846,6 +851,13 @@ manquante est refusé, avec son numéro de ligne.
 4. **Enveloppe.** CRC-32, décompression, puis comparaison de l'empreinte SHA-256.
 
 Un schéma attendu peut être imposé ; une archive d'un autre schéma est alors refusée.
+
+Le manifeste n'est pas cru au-delà de ce que les lectures permettent. Les tableaux d'un schéma
+sont à la mesure du manifeste, et un code externe ne restitue que sa parité : l'archive est
+refusée avant toute allocation si les lectures reconnues sont moins nombreuses que les brins de
+données (fountain : une goutte par bloc ; goldman : de quoi couvrir chaque base du message). Un
+manifeste forgé, au CRC exact, qui annonce une archive immense pour une poignée de lectures ne
+coûte donc rien.
 
 ## 14. Générateur pseudo-aléatoire
 

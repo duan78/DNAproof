@@ -350,13 +350,31 @@ impl State {
 /// Ce qu'une chaîne est autorisée à supposer, et ce qui fait échouer le décodage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Search {
-    /// Hypothèses au plus ; au-delà, le décodage échoue.
+    /// Hypothèses au plus ; au-delà, le décodage échoue. Au plus [`Search::MAX_BUDGET`] : les
+    /// hypothèses en attente sont numérotées sur 24 bits.
     pub budget: usize,
     /// Erreurs qu'une chaîne peut déjà avoir supposées, en plus de sa part proportionnelle.
     pub base: u32,
     /// Écart de score, en millièmes de point, jusqu'où un rival d'un autre message fait échouer
     /// le décodage.
     pub margin: i32,
+}
+
+impl Search {
+    /// Le plus grand budget admis : un rang d'hypothèse tient dans les 24 bits de poids faible
+    /// d'une tête de seau, les huit autres portant l'époque de la lecture.
+    pub const MAX_BUDGET: usize = 1 << 24;
+
+    /// Vérifie ce que la file d'attente suppose des règles.
+    fn assert_sound(self) {
+        assert!(
+            self.budget <= Self::MAX_BUDGET,
+            "le budget de la recherche ({}) dépasse {} : les hypothèses en attente sont \
+             numérotées sur 24 bits",
+            self.budget,
+            Self::MAX_BUDGET
+        );
+    }
 }
 
 impl Default for Search {
@@ -394,6 +412,18 @@ struct Frame {
 impl Frame {
     fn new(layout: Layout) -> Self {
         assert!(layout.chars > 0, "un code d'au moins une base");
+        // Le masque de l'historique tient dans un mot de 64 bits, et une base qui correspond doit
+        // faire gagner : la lecture entièrement correspondante est le plus bas des scores.
+        assert!(
+            layout.rate.history < 64,
+            "l'historique du hachis ({}) dépasse ce qu'un mot de 64 bits retient",
+            layout.rate.history
+        );
+        assert!(
+            layout.rate.reward < 0,
+            "la récompense d'une base qui correspond ({}) doit être négative",
+            layout.rate.reward
+        );
         let mut frame = Self {
             history_mask: (1u64 << layout.rate.history) - 1,
             bits: Vec::with_capacity(layout.chars),
@@ -848,6 +878,7 @@ impl Decoder {
 
     /// Un décodeur aux règles données.
     pub fn with_search(layout: Layout, search: Search) -> Self {
+        search.assert_sound();
         let frame = Frame::new(layout);
         let (origin, width) = score_range(&frame, &search);
         Self {
@@ -870,6 +901,7 @@ impl Decoder {
     /// Change les règles de la recherche — le budget, la ligne d'abandon, la marge du rival —,
     /// entre deux lectures. La mémoire s'agrandit s'il le faut.
     pub fn set_search(&mut self, search: Search) {
+        search.assert_sound();
         let (origin, width) = score_range(&self.frame, &search);
         if (origin, width) != (self.pending.origin, self.pending.width) {
             self.pending = Pending::new(origin, width);
@@ -1734,6 +1766,49 @@ mod tests {
             solved >= 3 * (layout.chars - 40 - SALT_BITS),
             "{solved} lectures restituées"
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "numérotées sur 24 bits")]
+    fn a_budget_beyond_the_numbering_of_hypotheses_is_refused() {
+        // Au-delà, le rang d'une hypothèse débordait sur l'époque de la lecture, portée par les
+        // huit bits de poids fort d'une tête de seau.
+        let beyond = Search {
+            budget: Search::MAX_BUDGET + 1,
+            ..Search::default()
+        };
+        let _ = Decoder::with_search(Layout::strand(Rate::HALF), beyond);
+    }
+
+    #[test]
+    #[should_panic(expected = "24 bits")]
+    fn a_budget_beyond_the_numbering_is_refused_between_two_reads() {
+        let mut decoder = Decoder::new(Layout::strand(Rate::HALF));
+        let beyond = Search {
+            budget: Search::MAX_BUDGET + 1,
+            ..Search::default()
+        };
+        decoder.set_search(beyond);
+    }
+
+    #[test]
+    #[should_panic(expected = "mot de 64 bits")]
+    fn a_history_beyond_a_word_is_refused() {
+        let rate = Rate {
+            history: 64,
+            ..Rate::HALF
+        };
+        let _ = Decoder::new(Layout::strand(rate));
+    }
+
+    #[test]
+    #[should_panic(expected = "doit être négative")]
+    fn a_positive_reward_is_refused() {
+        let rate = Rate {
+            reward: 35,
+            ..Rate::HALF
+        };
+        let _ = Decoder::new(Layout::strand(rate));
     }
 
     #[test]

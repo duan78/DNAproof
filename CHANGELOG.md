@@ -5,6 +5,12 @@ suivent la [gestion sémantique](https://semver.org/lang/fr/).
 
 ## [Non publié]
 
+### Ajouté
+
+- **`adn decode --max-output <octets>`**, aussi sur `adn verify` : borne la taille du fichier
+  restitué. `DecodeOptions::max_output_bytes` pour la bibliothèque ; `adn-web` le règle sur
+  `server.upload_limit` : il ne restitue que des fichiers qu'il aurait pu archiver.
+
 ### Corrigé
 
 - **Vote des lectures d'un même brin** (`strands`, `grass`, `hedges`, et lectures corrigées de
@@ -18,6 +24,19 @@ suivent la [gestion sémantique](https://semver.org/lang/fr/).
   même position est refusé. Une lecture à une erreur de l'un se rangeait dans l'autre échantillon,
   sans erreur signalée. Tous les index des kits Nextera passent : deux paires sont à deux bases,
   et donnent une paire ambiguë, comme avant.
+
+### Sécurité
+
+- **Manifestes forgés** : chaque schéma refuse une archive avant d'allouer ses tableaux quand les
+  lectures reconnues sont moins nombreuses que les brins de données. Un manifeste d'une archive de
+  200 octets annonçant deux milliards de blocs `fountain` faisait allouer des giga-octets de
+  mémoire.
+- **Bombe de compression** : la taille décompressée est bornée dès l'en-tête (voir
+  `--max-output`), la fenêtre de zstd à 8 Mio, et la longueur LZ4 ne tronque plus sur 32 bits.
+- `hedges` : un budget au-delà de 2²⁴ hypothèses, un historique de hachis de 64 bits ou plus, ou
+  une récompense positive, sont refusés avec un message, au lieu de corrompre la file d'attente.
+- `goldman` : les voix d'une position tiennent sur 32 bits. Au-delà de 65 535 lectures d'une même
+  position, le compteur revenait à zéro.
 
 ## [0.2.0] — 2026-11-23
 
