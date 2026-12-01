@@ -11,13 +11,15 @@
 //! compare au rangement, et compte les fausses attributions.
 
 use crate::output::{thousands, Printer};
-use adn_core::fasta::Writer;
+use adn_core::fasta::{self, Record, Writer};
 use adn_core::library::{place, Library, Placement};
 use adn_simulation::truth_sample;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fs::File;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 /// Un échantillon connu par ses index : `<i7>[+<i5>]`, ou `<i7>[+<i5>]=<nom>`. Chaque index est
@@ -271,64 +273,12 @@ pub(crate) fn run(args: &DemuxArgs<'_>, out: &Printer) -> Result<()> {
         }
         (None, false) => declared(samples)?,
     };
-    let read = |path: &Path| crate::commands::read_reads(&[path.to_path_buf()]);
-    let r1 = read(r1_path)?;
-    let r2 = read(r2_path)?;
-    let i7 = read(i7_path)?;
-    let i5 = i5_path.map(read).transpose()?;
-    let counts = [
-        r1.len(),
-        r2.len(),
-        i7.len(),
-        i5.as_ref().map_or(r1.len(), |records| records.len()),
-    ];
-    if counts.iter().any(|&count| count != counts[0]) {
-        bail!(
-            "les fichiers de lectures n'ont pas le même nombre de lectures : R1 {}, R2 {}, i7 {}{}",
-            counts[0],
-            counts[1],
-            counts[2],
-            i5.as_ref()
-                .map(|records| format!(", i5 {}", records.len()))
-                .unwrap_or_default()
-        );
-    }
-    let pairs: Vec<RawPair<'_>> = (0..r1.len())
-        .map(|rank| {
-            let id = read_id(&r1[rank].header);
-            let others = [("R2", &r2[rank]), ("i7", &i7[rank])];
-            for (label, record) in &others {
-                let other = read_id(&record.header);
-                if other != id {
-                    bail!("les lectures {label} et R1 ne sont pas appariées au rang {} : {other} face à {id}", rank + 1);
-                }
-            }
-            if let Some(records) = &i5 {
-                let other = read_id(&records[rank].header);
-                if other != id {
-                    bail!("les lectures i5 et R1 ne sont pas appariées au rang {} : {other} face à {id}", rank + 1);
-                }
-            }
-            let origin = truth.then(|| truth_sample(&r1[rank].header)).flatten();
-            if truth && origin.is_none() {
-                bail!(
-                    "la lecture {id} ne porte pas l'échantillon d'origine dans son en-tête ; \
-                     --truth s'applique aux lectures d'`adn simulate --library`"
-                );
-            }
-            Ok(RawPair {
-                id,
-                r1: &r1[rank].sequence,
-                r2: &r2[rank].sequence,
-                i7: &i7[rank].sequence,
-                i5: i5.as_ref().map(|records| records[rank].sequence.as_slice()),
-                origin,
-            })
-        })
-        .collect::<Result<_>>()?;
+    // Les paires se rangent l'une après l'autre, et les sorties s'écrivent au fil de l'eau : les
+    // fichiers de lectures se lisent par blocs, sans jamais tenir entiers en mémoire — plusieurs
+    // gigaoctets pour un run de séquençage.
+    let mut sources = Sources::open(r1_path, r2_path, i7_path, i5_path)?;
+    let mut block = Block::default();
 
-    std::fs::create_dir_all(output)
-        .with_context(|| format!("impossible de créer {}", output.display()))?;
     let mut writers: Vec<Option<Writer>> = library.samples().iter().map(|_| None).collect();
     let paths: Vec<String> = library
         .samples()
@@ -340,20 +290,46 @@ pub(crate) fn run(args: &DemuxArgs<'_>, out: &Printer) -> Result<()> {
                 .to_string()
         })
         .collect();
-    let mut report = demultiplex(&library, &pairs, &mut |sample, id, sequence| {
-        let path = &paths[sample];
-        if writers[sample].is_none() {
-            writers[sample] =
-                Some(Writer::create(path).with_context(|| {
+    let mut report = Demultiplexed {
+        echantillons: library
+            .samples()
+            .iter()
+            .map(|sample| SampleCounts {
+                nom: sample.name.clone(),
+                ..SampleCounts::default()
+            })
+            .collect(),
+        ..Demultiplexed::default()
+    };
+    // Une lecture illisible ou des lectures mal appariées arrêtent tout : les fichiers en cours
+    // d'écriture sont abandonnés, temporaires compris, et aucune sortie ne reste à moitié faite.
+    let mut prepared = false;
+    loop {
+        let pairs = sources.block(&mut block, truth)?;
+        if pairs.is_empty() {
+            break;
+        }
+        // Le dossier des sorties n'apparaît qu'avec la première lecture à ranger.
+        if !prepared {
+            std::fs::create_dir_all(output)
+                .with_context(|| format!("impossible de créer {}", output.display()))?;
+            prepared = true;
+        }
+        let ranged = demultiplex(&library, &pairs, &mut |sample, id, sequence| {
+            let path = &paths[sample];
+            if writers[sample].is_none() {
+                writers[sample] = Some(Writer::create(path).with_context(|| {
                     format!("impossible d'écrire {}", Path::new(path).display())
                 })?);
-        }
-        writers[sample]
-            .as_mut()
-            .unwrap()
-            .write(id, sequence)
-            .map_err(anyhow::Error::from)
-    })?;
+            }
+            writers[sample]
+                .as_mut()
+                .unwrap()
+                .write(id, sequence)
+                .map_err(anyhow::Error::from)
+        })?;
+        report.absorb(ranged);
+    }
     for (rank, writer) in writers.into_iter().enumerate() {
         if let Some(writer) = writer {
             writer.finish()?;
@@ -421,6 +397,217 @@ pub(crate) fn run(args: &DemuxArgs<'_>, out: &Printer) -> Result<()> {
         text.push_str("Chaque échantillon se décode : adn decode <fichier>\n");
         text
     })
+}
+
+impl Demultiplexed {
+    /// Ajoute le bilan d'un bloc de paires au bilan de la commande.
+    fn absorb(&mut self, part: Demultiplexed) {
+        self.paires += part.paires;
+        self.ambigues += part.ambigues;
+        self.inconnues += part.inconnues;
+        self.coupees_r1 += part.coupees_r1;
+        self.coupees_r2 += part.coupees_r2;
+        self.r2_partielles += part.r2_partielles;
+        for (whole, part) in self.echantillons.iter_mut().zip(part.echantillons) {
+            whole.paires += part.paires;
+            whole.lectures += part.lectures;
+            whole.erreurs_index += part.erreurs_index;
+        }
+        if let Some(part) = part.verite {
+            let whole = self.verite.get_or_insert_with(Truth::default);
+            whole.justes += part.justes;
+            whole.fausses += part.fausses;
+            for confusion in part.confusions {
+                match whole
+                    .confusions
+                    .iter_mut()
+                    .find(|seen| seen.origine == confusion.origine && seen.range == confusion.range)
+                {
+                    Some(seen) => seen.lectures += confusion.lectures,
+                    None => whole.confusions.push(confusion),
+                }
+            }
+            whole
+                .confusions
+                .sort_by(|a, b| (&a.origine, &a.range).cmp(&(&b.origine, &b.range)));
+        }
+    }
+}
+
+/// Paires d'un bloc. La mémoire d'un démultiplexage ne dépend pas de la taille des fichiers :
+/// huit mille paires de lectures tiennent en quelques méga-octets.
+const BLOCK: usize = 8192;
+
+/// Les noms des fichiers, dans l'ordre où ils sont lus.
+const LABELS: [&str; 4] = ["R1", "R2", "i7", "i5"];
+
+/// Un fichier de lectures, ouvert.
+type Reads = fasta::Reader<BufReader<File>>;
+
+/// Les fichiers de lectures, lus rangée par rangée.
+struct Sources {
+    files: [Option<Reads>; 3],
+    i5: Option<Reads>,
+    paths: Vec<PathBuf>,
+    /// Lectures lues de chaque fichier.
+    counts: [usize; 4],
+}
+
+impl Sources {
+    fn open(r1: &Path, r2: &Path, i7: &Path, i5: Option<&Path>) -> Result<Self> {
+        let open = |path: &Path| {
+            fasta::Reader::open(path)
+                .with_context(|| format!("impossible de lire {}", path.display()))
+        };
+        let mut paths = vec![r1.to_path_buf(), r2.to_path_buf(), i7.to_path_buf()];
+        if let Some(path) = i5 {
+            paths.push(path.to_path_buf());
+        }
+        Ok(Self {
+            files: [Some(open(r1)?), Some(open(r2)?), Some(open(i7)?)],
+            i5: i5.map(open).transpose()?,
+            paths,
+            counts: [0; 4],
+        })
+    }
+
+    /// Le nombre de fichiers, l'index i5 étant facultatif.
+    fn len(&self) -> usize {
+        3 + usize::from(self.i5.is_some())
+    }
+
+    /// Le fichier de rang `rank`.
+    fn reader(&mut self, rank: usize) -> &mut Reads {
+        match rank {
+            0..=2 => self.files[rank].as_mut().expect("ouvert"),
+            3 => self.i5.as_mut().expect("présent"),
+            _ => unreachable!("quatre fichiers au plus"),
+        }
+    }
+
+    /// La rangée de lectures suivante ; `None` à la fin de tous les fichiers. Des fichiers qui
+    /// n'ont pas le même nombre de lectures s'arrêtent ici — un fichier vide en premier lieu,
+    /// et avec le décompte exact.
+    fn next(&mut self) -> Result<Option<[Option<Record>; 4]>> {
+        let files = self.len();
+        let mut row: [Option<Record>; 4] = std::array::from_fn(|_| None);
+        for (rank, record) in row.iter_mut().enumerate().take(files) {
+            *record = self.reader(rank).next().transpose()?;
+        }
+        let found = row[..files]
+            .iter()
+            .filter(|record| record.is_some())
+            .count();
+        if found == 0 {
+            return Ok(None);
+        }
+        if found != files {
+            for (rank, record) in row.iter().enumerate().take(files) {
+                if record.is_some() {
+                    self.counts[rank] += 1 + rest(self.reader(rank))?;
+                }
+            }
+            if let Some(empty) = (0..files).find(|&rank| self.counts[rank] == 0) {
+                bail!(
+                    "{} ne contient aucune séquence",
+                    self.paths[empty].display()
+                );
+            }
+            let i5 = if files == 4 {
+                format!(", i5 {}", self.counts[3])
+            } else {
+                String::new()
+            };
+            bail!(
+                "les fichiers de lectures n'ont pas le même nombre de lectures : R1 {}, R2 {}, i7 {}{i5}",
+                self.counts[0],
+                self.counts[1],
+                self.counts[2]
+            );
+        }
+        for count in &mut self.counts[..files] {
+            *count += 1;
+        }
+        Ok(Some(row))
+    }
+
+    /// Lit le bloc suivant dans `block`, vérifie l'appariement de ses rangées, et rend ses
+    /// paires. Vide à la fin des fichiers.
+    fn block<'a>(&mut self, block: &'a mut Block, truth: bool) -> Result<Vec<RawPair<'a>>> {
+        block.clear();
+        while block.records[0].len() < BLOCK {
+            let Some(row) = self.next()? else {
+                break;
+            };
+            for (records, record) in block.records.iter_mut().zip(row) {
+                let Some(record) = record else {
+                    continue;
+                };
+                // Les lectures de la version 0.1 ne sont plus lues.
+                if record.header.contains(fasta::LEGACY_MARKER) {
+                    bail!("{}", fasta::LEGACY_HINT);
+                }
+                records.push(record);
+            }
+        }
+        // Le rang d'une lecture compte depuis le début des fichiers.
+        let before = self.counts[0] - block.records[0].len();
+        let files = self.len();
+        let mut pairs = Vec::with_capacity(block.records[0].len());
+        for rank in 0..block.records[0].len() {
+            let id = read_id(&block.records[0][rank].header);
+            for (label, records) in LABELS[1..files].iter().zip(&block.records[1..files]) {
+                let other = read_id(&records[rank].header);
+                if other != id {
+                    bail!(
+                        "les lectures {label} et R1 ne sont pas appariées au rang {} : {other} face à {id}",
+                        before + rank + 1
+                    );
+                }
+            }
+            let origin = truth
+                .then(|| truth_sample(&block.records[0][rank].header))
+                .flatten();
+            if truth && origin.is_none() {
+                bail!(
+                    "la lecture {id} ne porte pas l'échantillon d'origine dans son en-tête ; \
+                     --truth s'applique aux lectures d'`adn simulate --library`"
+                );
+            }
+            pairs.push(RawPair {
+                id,
+                r1: &block.records[0][rank].sequence,
+                r2: &block.records[1][rank].sequence,
+                i7: &block.records[2][rank].sequence,
+                i5: (files == 4).then(|| block.records[3][rank].sequence.as_slice()),
+                origin,
+            });
+        }
+        Ok(pairs)
+    }
+}
+
+/// Combien de lectures reste-t-il dans un fichier, lu jusqu'au bout.
+fn rest(reader: &mut Reads) -> Result<usize> {
+    let mut left = 0usize;
+    while reader.next().transpose()?.is_some() {
+        left += 1;
+    }
+    Ok(left)
+}
+
+/// Les lectures d'un bloc, avant d'être rangées.
+#[derive(Default)]
+struct Block {
+    records: [Vec<Record>; 4],
+}
+
+impl Block {
+    fn clear(&mut self) {
+        for records in &mut self.records {
+            records.clear();
+        }
+    }
 }
 
 /// Accorde un nom avec son nombre : « 1 paire de lectures », « 12 paires de lectures ».
@@ -492,5 +679,93 @@ mod tests {
         assert_eq!(report.echantillons[1].erreurs_index, 0);
         assert_eq!(report.echantillons[1].paires, 1);
         assert_eq!(report.inconnues, 1);
+    }
+
+    /// Un fichier de `count` lectures FASTQ, dont l'en-tête de rang `rank` est donné par `id`.
+    fn fastq(path: &Path, count: usize, id: impl Fn(usize) -> String) {
+        let mut text = String::new();
+        for rank in 0..count {
+            text.push_str(&format!("@{}\nACGT\n+\nIIII\n", id(rank)));
+        }
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn reads_cross_block_boundaries_and_mispairings_keep_their_rank() {
+        // Les fichiers se lisent par blocs : une paire mal appariée après la première frontière
+        // doit être reconnue, et rangée au bon rang.
+        let directory =
+            std::env::temp_dir().join(format!("adn-demux-blocks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let (r1, r2, i7) = (
+            directory.join("r1.fastq"),
+            directory.join("r2.fastq"),
+            directory.join("i7.fastq"),
+        );
+        let aligned = |rank: usize| format!("read{rank}");
+        let count = 2 * BLOCK + 5;
+        // Lit les trois fichiers bloc par bloc, en contrôlant chaque paire ; rend la taille des
+        // blocs.
+        let read_all = || -> Result<Vec<usize>> {
+            let mut sources = Sources::open(&r1, &r2, &i7, None)?;
+            let mut block = Block::default();
+            let mut sizes = Vec::new();
+            loop {
+                let before: usize = sizes.iter().sum();
+                let pairs = sources.block(&mut block, false)?;
+                if pairs.is_empty() {
+                    return Ok(sizes);
+                }
+                for (offset, pair) in pairs.iter().enumerate() {
+                    assert_eq!(pair.id, aligned(before + offset));
+                }
+                sizes.push(pairs.len());
+            }
+        };
+
+        // Appariées : deux blocs pleins, un dernier partiel, puis rien.
+        fastq(&r1, count, aligned);
+        fastq(&r2, count, aligned);
+        fastq(&i7, count, aligned);
+        assert_eq!(read_all().unwrap(), [BLOCK, BLOCK, 5]);
+
+        // Une lecture R2 d'un autre nom juste après la première frontière.
+        fastq(&r2, count, |rank| {
+            if rank == BLOCK + 3 {
+                "ailleurs".to_string()
+            } else {
+                aligned(rank)
+            }
+        });
+        let error = read_all().unwrap_err().to_string();
+        assert!(
+            error.contains("les lectures R2 et R1 ne sont pas appariées"),
+            "{error}"
+        );
+        assert!(error.contains(&format!("au rang {}", BLOCK + 4)), "{error}");
+
+        // Un fichier plus court : le décompte est exact, lu jusqu'au bout.
+        fastq(&r2, count - 7, aligned);
+        let error = read_all().unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("R1 {count}, R2 {}, i7 {count}", count - 7)),
+            "{error}"
+        );
+        fastq(&r2, 1, aligned);
+        let error = read_all().unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("R1 {count}, R2 1, i7 {count}")),
+            "{error}"
+        );
+
+        // Un fichier vide.
+        fastq(&r2, 0, aligned);
+        let error = read_all().unwrap_err().to_string();
+        assert!(
+            error.contains("r2.fastq ne contient aucune séquence"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

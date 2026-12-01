@@ -54,6 +54,12 @@ suivent la [gestion sémantique](https://semver.org/lang/fr/).
   poste : l'encodage de 1 Mio passe de 420 à 170 ms (`grass`) et de 320 à 240 ms (`ldpc`) ; le
   décodage `ldpc` abîmé (1 % de substitutions, couverture 3) gagne 10 à 16 % ; le log-MAP de
   308 bits, 9 à 17 %. L'intact est inchangé.
+- **`adn demux`** lit ses fichiers par blocs de 8 192 paires : la mémoire d'un démultiplexage
+  ne dépend plus de leur taille. Les trois ou quatre fichiers de lectures étaient chargés en
+  entier — plusieurs gigaoctets pour un run de séquençage. La bibliothèque gagne un lecteur
+  FASTA/FASTQ un à un (`fasta::Reader`), qui rend, erreur comprise, ce que la lecture entière.
+  Une écriture abandonnée — une erreur, une interruption — emporte désormais son fichier
+  temporaire, au lieu de le laisser à côté du fichier visé.
 
 ### Sécurité
 

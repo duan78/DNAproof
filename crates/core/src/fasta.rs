@@ -30,10 +30,11 @@ pub struct Record {
 }
 
 /// Fichier en cours d'écriture, via un fichier temporaire voisin : en cas d'interruption, le
-/// fichier visé reste absent ou inchangé, jamais à moitié écrit.
+/// fichier visé reste absent ou inchangé, jamais à moitié écrit — et l'écriture abandonnée
+/// emporte son temporaire.
 struct StagedFile {
-    file: BufWriter<File>,
-    temporary: PathBuf,
+    file: Option<BufWriter<File>>,
+    temporary: Option<PathBuf>,
     final_path: PathBuf,
 }
 
@@ -54,31 +55,61 @@ impl StagedFile {
             DnaError::Decoding(format!("impossible de créer {}: {e}", temporary.display()))
         })?;
         Ok(Self {
-            file: BufWriter::with_capacity(1 << 20, file),
-            temporary,
+            file: Some(BufWriter::with_capacity(1 << 20, file)),
+            temporary: Some(temporary),
             final_path,
         })
     }
 
-    fn finish(self) -> Result<PathBuf> {
-        let Self {
-            mut file,
-            temporary,
-            final_path,
-        } = self;
+    /// Le flux en cours d'écriture.
+    fn writer(&mut self) -> &mut BufWriter<File> {
+        self.file
+            .as_mut()
+            .expect("un fichier en cours d'écriture a son flux")
+    }
+
+    /// Ferme le flux et renomme le temporaire à sa place définitive.
+    fn finish(mut self) -> Result<PathBuf> {
+        let file = self
+            .file
+            .take()
+            .expect("un fichier en cours d'écriture a son flux");
+        let temporary = self
+            .temporary
+            .take()
+            .expect("un fichier en cours d'écriture a son temporaire");
+        let written = Self::commit(file, &temporary, &self.final_path);
+        if written.is_err() {
+            // Rien ne reste à moitié : le temporaire part avec l'erreur.
+            let _ = std::fs::remove_file(&temporary);
+        }
+        written
+    }
+
+    fn commit(mut file: BufWriter<File>, temporary: &Path, final_path: &Path) -> Result<PathBuf> {
         // Jusqu'ici les octets sont dans les tampons de l'application et du système : une coupure
         // de courant les perdait, et le fichier renommé apparaissait vide. Sur disque d'abord.
         file.flush()?;
         file.get_ref().sync_all()?;
         drop(file);
-        std::fs::rename(&temporary, &final_path).map_err(|e| {
+        std::fs::rename(temporary, final_path).map_err(|e| {
             DnaError::Io(std::io::Error::new(
                 e.kind(),
                 format!("{} -> {}: {e}", temporary.display(), final_path.display()),
             ))
         })?;
-        sync_directory(&final_path);
-        Ok(final_path)
+        sync_directory(final_path);
+        Ok(final_path.to_path_buf())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        // Une écriture abandonnée — une erreur, une interruption — ne laisse pas son temporaire.
+        if let Some(temporary) = self.temporary.take() {
+            drop(self.file.take());
+            let _ = std::fs::remove_file(temporary);
+        }
     }
 }
 
@@ -118,7 +149,7 @@ impl Writer {
 
     /// Écrit un enregistrement.
     pub fn write(&mut self, header: &str, sequence: &[u8]) -> Result<()> {
-        let file = &mut self.staged.file;
+        let file = self.staged.writer();
         file.write_all(b">")?;
         file.write_all(header.as_bytes())?;
         file.write_all(b"\n")?;
@@ -169,7 +200,7 @@ impl FastqWriter {
                 "qualité {byte} hors de l'échelle Phred+33 (33 à 126)"
             )));
         }
-        let file = &mut self.staged.file;
+        let file = self.staged.writer();
         file.write_all(b"@")?;
         file.write_all(header.as_bytes())?;
         file.write_all(b"\n")?;
@@ -231,7 +262,7 @@ pub fn write_archive<P: AsRef<Path>>(
 /// fichier visé reste absent ou inchangé, jamais à moitié écrit.
 pub fn write_atomic<P: AsRef<Path>>(path: P, contents: &[u8]) -> Result<()> {
     let mut staged = StagedFile::create(path.as_ref())?;
-    staged.file.write_all(contents)?;
+    staged.writer().write_all(contents)?;
     staged.finish()?;
     Ok(())
 }
@@ -290,16 +321,206 @@ fn unexpected(line: usize, byte: u8) -> DnaError {
     ))
 }
 
-/// Lit des enregistrements depuis un flux FASTA ou FASTQ.
+/// Lit tous les enregistrements d'un flux FASTA ou FASTQ. Pour les lire un par un, sans rien
+/// garder en mémoire, voir [`Reader`].
+pub fn read_reader<R: BufRead>(reader: R) -> Result<Vec<Record>> {
+    Reader::new(reader)?.collect()
+}
+
+/// Lecteur d'enregistrements FASTA ou FASTQ, l'un après l'autre : un gros fichier de lectures se
+/// parcourt en mémoire constante. [`read_reader`] les lit tous.
 ///
 /// Le format se reconnaît à son premier caractère utile : `@` ouvre un FASTQ, lu par blocs de
 /// quatre lignes ; tout autre ouvre un FASTA.
-pub fn read_reader<R: BufRead>(mut reader: R) -> Result<Vec<Record>> {
-    let mut line_number = 0usize;
-    if opens_fastq(&mut reader, &mut line_number)? {
-        read_fastq(&mut reader, line_number)
-    } else {
-        read_fasta(&mut reader, line_number)
+pub struct Reader<R: BufRead> {
+    reader: R,
+    fastq: bool,
+    /// Vrai quand il n'y a plus rien à lire, ou qu'une erreur a été rendue : elle ne se répète pas.
+    done: bool,
+    line_number: usize,
+    /// La ligne courante, réutilisée.
+    line: Vec<u8>,
+    /// En-tête lu, et la séquence qui s'accumule jusqu'au prochain en-tête (FASTA).
+    pending: Option<(String, Vec<u8>)>,
+}
+
+impl Reader<BufReader<File>> {
+    /// Ouvre un fichier FASTA ou FASTQ.
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let file = File::open(&path).map_err(|e| {
+            DnaError::Decoding(format!(
+                "impossible d'ouvrir {}: {e}",
+                path.as_ref().display()
+            ))
+        })?;
+        Self::new(BufReader::with_capacity(1 << 20, file))
+    }
+}
+
+impl<R: BufRead> Reader<R> {
+    /// Lit un flux, dont le format se reconnaît à son premier caractère utile.
+    pub fn new(mut reader: R) -> Result<Self> {
+        let mut line_number = 0usize;
+        let fastq = opens_fastq(&mut reader, &mut line_number)?;
+        Ok(Self {
+            reader,
+            fastq,
+            done: false,
+            line_number,
+            line: Vec::new(),
+            pending: None,
+        })
+    }
+
+    /// La ligne suivante, fin de ligne retirée, dans `line` ; `false` à la fin du fichier.
+    fn read_line(&mut self) -> Result<bool> {
+        self.line.clear();
+        if self
+            .reader
+            .read_until(b'\n', &mut self.line)
+            .map_err(unreadable)?
+            == 0
+        {
+            return Ok(false);
+        }
+        self.line_number += 1;
+        if self.line.last() == Some(&b'\n') {
+            self.line.pop();
+            if self.line.last() == Some(&b'\r') {
+                self.line.pop();
+            }
+        }
+        Ok(true)
+    }
+
+    /// L'erreur d'une ligne refusée, qui arrête la lecture.
+    fn refused(&mut self, what: &str) -> DnaError {
+        self.done = true;
+        DnaError::Decoding(format!("ligne {} : {what}", self.line_number))
+    }
+
+    /// Une erreur qui arrête la lecture.
+    fn stops(&mut self, error: DnaError) -> DnaError {
+        self.done = true;
+        error
+    }
+
+    /// L'enregistrement FASTA suivant : les lignes d'un en-tête à l'autre.
+    fn next_fasta(&mut self) -> Option<Result<Record>> {
+        loop {
+            match self.read_line() {
+                Err(error) => return Some(Err(self.stops(error))),
+                Ok(false) => {
+                    self.done = true;
+                    return self
+                        .pending
+                        .take()
+                        .map(|(header, sequence)| Ok(Record { header, sequence }));
+                }
+                Ok(true) => {}
+            }
+            match self.line.first() {
+                None | Some(b';') => continue,
+                Some(b'>') => {
+                    let text = String::from_utf8_lossy(&self.line[1..]).trim().to_string();
+                    if text.is_empty() {
+                        return Some(Err(self.refused("en-tête vide")));
+                    }
+                    match self.pending.replace((text, Vec::new())) {
+                        None => continue,
+                        Some((header, sequence)) => return Some(Ok(Record { header, sequence })),
+                    }
+                }
+                Some(_) => {
+                    let Some((_, sequence)) = self.pending.as_mut() else {
+                        return Some(Err(self.refused("séquence avant le premier en-tête")));
+                    };
+                    if let Err(error) = extend_sequence(sequence, &self.line, self.line_number) {
+                        return Some(Err(self.stops(error)));
+                    }
+                }
+            }
+        }
+    }
+
+    /// L'enregistrement FASTQ suivant : quatre lignes.
+    fn next_fastq(&mut self) -> Option<Result<Record>> {
+        const INCOMPLETE: &str =
+            "enregistrement FASTQ incomplet (en-tête, séquence, « + », qualités)";
+        // L'en-tête. Une ligne vide entre deux enregistrements ne compte pas.
+        let header = loop {
+            match self.read_line() {
+                Err(error) => return Some(Err(self.stops(error))),
+                Ok(false) => {
+                    self.done = true;
+                    return None;
+                }
+                Ok(true) => {}
+            }
+            if self.line.is_empty() {
+                continue;
+            }
+            if self.line[0] != b'@' {
+                return Some(Err(
+                    self.refused("en-tête FASTQ attendu, qui commence par @")
+                ));
+            }
+            let header = String::from_utf8_lossy(&self.line[1..]).trim().to_string();
+            if header.is_empty() {
+                return Some(Err(self.refused("en-tête vide")));
+            }
+            break header;
+        };
+        // La séquence.
+        match self.read_line() {
+            Err(error) => return Some(Err(self.stops(error))),
+            Ok(false) => return Some(Err(self.refused(INCOMPLETE))),
+            Ok(true) => {}
+        }
+        let mut sequence = Vec::with_capacity(self.line.len());
+        if let Err(error) = extend_sequence(&mut sequence, &self.line, self.line_number) {
+            return Some(Err(self.stops(error)));
+        }
+        // La ligne « + ».
+        match self.read_line() {
+            Err(error) => return Some(Err(self.stops(error))),
+            Ok(false) => return Some(Err(self.refused(INCOMPLETE))),
+            Ok(true) => {}
+        }
+        if self.line.first() != Some(&b'+') {
+            return Some(Err(self.refused("ligne « + » attendue après la séquence")));
+        }
+        // Les qualités comptent un caractère par base : c'est aussi ce qui garantit qu'elles
+        // tiennent sur une seule ligne, quand bien même elles commenceraient par `@` ou `+`.
+        match self.read_line() {
+            Err(error) => return Some(Err(self.stops(error))),
+            Ok(false) => return Some(Err(self.refused(INCOMPLETE))),
+            Ok(true) => {}
+        }
+        if self.line.len() != sequence.len() {
+            let mismatch = format!(
+                "{} caractères de qualité pour une séquence de {} bases",
+                self.line.len(),
+                sequence.len()
+            );
+            return Some(Err(self.refused(&mismatch)));
+        }
+        Some(Ok(Record { header, sequence }))
+    }
+}
+
+impl<R: BufRead> Iterator for Reader<R> {
+    type Item = Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        if self.fastq {
+            self.next_fastq()
+        } else {
+            self.next_fasta()
+        }
     }
 }
 
@@ -320,24 +541,8 @@ fn opens_fastq<R: BufRead>(reader: &mut R, line_number: &mut usize) -> Result<bo
     }
 }
 
-/// Une ligne d'un fichier FASTQ, fin de ligne retirée ; `None` à la fin du fichier.
-fn next_line<R: BufRead>(reader: &mut R, line_number: &mut usize) -> Result<Option<Vec<u8>>> {
-    let mut line = Vec::new();
-    if reader.read_until(b'\n', &mut line).map_err(unreadable)? == 0 {
-        return Ok(None);
-    }
-    *line_number += 1;
-    if line.last() == Some(&b'\n') {
-        line.pop();
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-    }
-    Ok(Some(line))
-}
-
-fn parse_sequence(line: &[u8], line_number: usize) -> Result<Vec<u8>> {
-    let mut sequence = Vec::with_capacity(line.len());
+/// Ajoute à `sequence` les bases d'une ligne, en majuscules ; blancs et tabulations tolérés.
+fn extend_sequence(sequence: &mut Vec<u8>, line: &[u8], line_number: usize) -> Result<()> {
     for &byte in line {
         match byte {
             b'A'..=b'Z' => sequence.push(byte),
@@ -346,114 +551,7 @@ fn parse_sequence(line: &[u8], line_number: usize) -> Result<Vec<u8>> {
             _ => return Err(unexpected(line_number, byte)),
         }
     }
-    Ok(sequence)
-}
-
-fn read_fasta<R: BufRead>(reader: R, mut line_number: usize) -> Result<Vec<Record>> {
-    let mut records: Vec<Record> = Vec::new();
-    let mut header: Option<String> = None;
-    let mut sequence: Vec<u8> = Vec::new();
-
-    for line in reader.split(b'\n') {
-        let line = line.map_err(unreadable)?;
-        line_number += 1;
-        let line = strip_eol(&line);
-
-        match line.first() {
-            None | Some(b';') => continue,
-            Some(b'>') => {
-                if let Some(previous) = header.take() {
-                    records.push(Record {
-                        header: previous,
-                        sequence: std::mem::take(&mut sequence),
-                    });
-                }
-                let text = String::from_utf8_lossy(&line[1..]).trim().to_string();
-                if text.is_empty() {
-                    return Err(DnaError::Decoding(format!(
-                        "ligne {line_number} : en-tête vide"
-                    )));
-                }
-                header = Some(text);
-            }
-            Some(_) => {
-                if header.is_none() {
-                    return Err(DnaError::Decoding(format!(
-                        "ligne {line_number} : séquence avant le premier en-tête"
-                    )));
-                }
-                sequence.extend_from_slice(&parse_sequence(line, line_number)?);
-            }
-        }
-    }
-    if let Some(previous) = header.take() {
-        records.push(Record {
-            header: previous,
-            sequence,
-        });
-    }
-    Ok(records)
-}
-
-fn read_fastq<R: BufRead>(mut reader: R, mut line_number: usize) -> Result<Vec<Record>> {
-    let incomplete = |line_number: usize| {
-        DnaError::Decoding(format!(
-            "ligne {line_number} : enregistrement FASTQ incomplet (en-tête, séquence, « + », \
-             qualités)"
-        ))
-    };
-    let mut records = Vec::new();
-    while let Some(line) = next_line(&mut reader, &mut line_number)? {
-        if line.is_empty() {
-            continue;
-        }
-        if line[0] != b'@' {
-            return Err(DnaError::Decoding(format!(
-                "ligne {line_number} : en-tête FASTQ attendu, qui commence par @"
-            )));
-        }
-        let header = String::from_utf8_lossy(&line[1..]).trim().to_string();
-        if header.is_empty() {
-            return Err(DnaError::Decoding(format!(
-                "ligne {line_number} : en-tête vide"
-            )));
-        }
-        let sequence = match next_line(&mut reader, &mut line_number)? {
-            Some(line) => parse_sequence(&line, line_number)?,
-            None => return Err(incomplete(line_number)),
-        };
-        match next_line(&mut reader, &mut line_number)? {
-            Some(line) if line.first() == Some(&b'+') => {}
-            Some(_) => {
-                return Err(DnaError::Decoding(format!(
-                    "ligne {line_number} : ligne « + » attendue après la séquence"
-                )));
-            }
-            None => return Err(incomplete(line_number)),
-        }
-        // Les qualités comptent un caractère par base : c'est aussi ce qui garantit qu'elles
-        // tiennent sur une seule ligne, quand bien même elles commenceraient par `@` ou `+`.
-        match next_line(&mut reader, &mut line_number)? {
-            Some(quality) if quality.len() == sequence.len() => {}
-            Some(quality) => {
-                return Err(DnaError::Decoding(format!(
-                    "ligne {line_number} : {} caractères de qualité pour une séquence de {} bases",
-                    quality.len(),
-                    sequence.len()
-                )));
-            }
-            None => return Err(incomplete(line_number)),
-        }
-        records.push(Record { header, sequence });
-    }
-    Ok(records)
-}
-
-fn strip_eol(line: &[u8]) -> &[u8] {
-    match line.last() {
-        Some(b'\r') => &line[..line.len() - 1],
-        _ => line,
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -462,6 +560,98 @@ mod tests {
 
     fn parse(text: &str) -> Result<Vec<Record>> {
         read_reader(text.as_bytes())
+    }
+
+    /// Un lecteur un à un rend ce que la lecture entière range — la même erreur, le même message.
+    fn assert_read_one_by_one(text: &str) {
+        let whole = parse(text);
+        let streamed: Result<Vec<Record>> = Reader::new(text.as_bytes()).unwrap().collect();
+        match (&whole, &streamed) {
+            (Ok(whole), Ok(streamed)) => assert_eq!(whole, streamed, "{text:?}"),
+            (Err(whole), Err(streamed)) => {
+                assert_eq!(whole.to_string(), streamed.to_string(), "{text:?}")
+            }
+            _ => {
+                panic!("un seul des deux lecteurs refuse {text:?} : {whole:?} face à {streamed:?}")
+            }
+        }
+        // Une erreur arrête la lecture : l'erreur une fois, puis plus rien.
+        if whole.is_err() {
+            let mut reader = Reader::new(text.as_bytes()).unwrap();
+            loop {
+                match reader.next() {
+                    Some(Ok(_)) => continue,
+                    Some(Err(_)) => break,
+                    None => panic!("la lecture un à un ne rend aucune erreur : {text:?}"),
+                }
+            }
+            assert!(reader.next().is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn records_are_read_one_by_one_like_whole() {
+        for text in [
+            "",
+            "\n\n",
+            ">a\n",
+            ">a\nACGT\n>b\nacgt\r\nNN\n",
+            ">a\r\nACGT\r\n>b\r\n",
+            "; un commentaire\n\n  \n>a\nACGT\n\n>b\nAC\nGT\n",
+            "a\nACGT\n",
+            ">\nACGT\n",
+            "> \nACGT\n",
+            ">a\nAC1T\n",
+            "@r1\nACGT\n+\nIIII\n@r2\nacgt\n+r2\nIIII\n",
+            "@r1\r\nACGT\r\n+\r\nIIII\r\n",
+            "@r1\nACGT\n+\nIIII\n\n@r2\nACGT\n+\nIIII\n",
+            "@r1\nACGT\n+\nIII\n",
+            "@r1\nACGT\n-\nIIII\n",
+            "@r1\nACGT\n",
+            "@r1\nACGT\n+\n",
+            "@r1\nACGT\n+\nIIII\npas un en-tête\n",
+            "r1\nACGT\n+\nIIII\n",
+            "@\nACGT\n+\nIIII\n",
+            "@r1\nAC1T\n+\nIIII\n",
+        ] {
+            assert_read_one_by_one(text);
+        }
+    }
+
+    #[test]
+    fn an_abandoned_writer_leaves_nothing_behind() {
+        let directory =
+            std::env::temp_dir().join(format!("adn-fasta-abandoned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("archive.fasta");
+        let partial = directory.join(".archive.fasta.part");
+
+        // Abandonnée en cours de route : ni le fichier, ni le temporaire.
+        let mut writer = Writer::create(&path).unwrap();
+        writer.write("a", b"ACGT").unwrap();
+        assert!(partial.exists(), "l'écriture passe par le temporaire");
+        drop(writer);
+        assert!(
+            !partial.exists(),
+            "l'écriture abandonnée emporte son temporaire"
+        );
+        assert!(!path.exists(), "et ne laisse rien à moitié");
+
+        // Une écriture refusée, de même.
+        let mut writer = FastqWriter::create(&path).unwrap();
+        assert!(writer.write("a", b"ACGT", b"III").is_err());
+        drop(writer);
+        assert!(!partial.exists());
+        assert!(!path.exists());
+
+        // Menée au bout : le fichier, et plus de temporaire.
+        let mut writer = Writer::create(&path).unwrap();
+        writer.write("a", b"ACGT").unwrap();
+        assert_eq!(writer.finish().unwrap(), path);
+        assert!(path.exists());
+        assert!(!partial.exists());
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
