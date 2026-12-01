@@ -4,7 +4,7 @@
 use adn_storage::{ArchiveInfo, SequenceRepository};
 use jiff::Timestamp;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -293,7 +293,9 @@ impl JobRegistry {
     /// Ne sont effacés que les fichiers nommés comme un résultat (`<identifiant>.fasta` ou
     /// `.bin`, et leurs temporaires) : tout autre fichier reste.
     pub fn discard_orphans(&self) -> std::io::Result<usize> {
-        let known: Vec<String> = self.read_jobs().keys().cloned().collect();
+        // Un ensemble : le nom de chaque fichier du dossier s'y cherche en temps constant,
+        // quel que soit le nombre de tâches.
+        let known: HashSet<String> = self.read_jobs().keys().cloned().collect();
         let mut discarded = 0usize;
         for entry in std::fs::read_dir(&self.directory)? {
             let entry = entry?;
@@ -302,7 +304,7 @@ impl JobRegistry {
                 continue;
             };
             // Un temporaire n'appartient à personne au démarrage : aucune écriture est en cours.
-            if !partial && known.iter().any(|known| known == id) {
+            if !partial && known.contains(id) {
                 continue;
             }
             match std::fs::remove_file(entry.path()) {

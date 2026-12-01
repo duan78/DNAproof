@@ -631,6 +631,14 @@ async fn read_upload(payload: &mut Multipart, limit: usize) -> Result<Upload, Ht
             (name, file_name)
         };
         let is_file = !file_name.is_empty();
+        // Dès l'en-tête du champ : un second fichier est refusé avant le premier de ses octets.
+        // Lu d'abord, il était tamponné en entier — jusqu'à la limite d'envoi — pour rien.
+        if is_file && files == 1 {
+            return Err(refusal(
+                StatusCode::BAD_REQUEST,
+                "un seul fichier par requête",
+            ));
+        }
         if !is_file && upload.fields.len() >= MAX_FIELDS {
             return Err(refusal(
                 StatusCode::BAD_REQUEST,
@@ -663,12 +671,6 @@ async fn read_upload(payload: &mut Multipart, limit: usize) -> Result<Upload, Ht
         }
         if is_file {
             files += 1;
-            if files > 1 {
-                return Err(refusal(
-                    StatusCode::BAD_REQUEST,
-                    "un seul fichier par requête",
-                ));
-            }
             upload.file_name = file_name;
             upload.data = data;
         } else {
@@ -1123,6 +1125,67 @@ mod tests {
         assert!(cross_site(&headers));
         headers.insert(fetch_site, header::HeaderValue::from_static("same-origin"));
         assert!(!cross_site(&headers));
+    }
+
+    #[actix_web::test]
+    async fn a_second_file_is_refused_before_it_is_read() {
+        use actix_web::error::PayloadError;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Régression : le second fichier d'une requête était lu en entier — jusqu'à la limite
+        // d'envoi — avant d'être refusé. Le flux compte ses octets tirés pour ce second fichier.
+        const BOUNDARY: &str = "adn-frontiere-de-test";
+        const CHUNK: usize = 64 * 1024;
+        const CHUNKS: usize = 64;
+        let second = CHUNKS * CHUNK;
+        let head = |name: &str| {
+            format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; \
+                 filename=\"{name}\"\r\n\r\n"
+            )
+        };
+        let mut parts = vec![web::Bytes::from(format!(
+            "{}x\r\n{}",
+            head("a.txt"),
+            head("b.txt")
+        ))];
+        parts.extend(std::iter::repeat_n(
+            web::Bytes::from_static(&[0; CHUNK]),
+            CHUNKS,
+        ));
+        parts.push(web::Bytes::from(format!("\r\n--{BOUNDARY}--\r\n")));
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&pulled);
+        let rank = AtomicUsize::new(0);
+        let stream = futures::stream::iter(parts).map(move |bytes| {
+            // Les morceaux du second fichier : tout, sauf le début et la fin du formulaire.
+            if (1..=CHUNKS).contains(&rank.fetch_add(1, Ordering::SeqCst)) {
+                counted.fetch_add(bytes.len(), Ordering::SeqCst);
+            }
+            Ok::<_, PayloadError>(bytes)
+        });
+        let mut headers = header::HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_str(&format!("multipart/form-data; boundary={BOUNDARY}"))
+                .unwrap(),
+        );
+        let mut multipart = Multipart::new(&headers, stream);
+
+        let refused = read_upload(&mut multipart, DEFAULT_LIMIT)
+            .await
+            .err()
+            .expect("deux fichiers sont refusés");
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let body = actix_web::body::to_bytes(refused.into_parts().1)
+            .await
+            .unwrap_or_default();
+        assert!(String::from_utf8_lossy(&body).contains("un seul fichier"));
+        let pulled = pulled.load(Ordering::SeqCst);
+        assert!(
+            pulled < second / 4,
+            "{pulled} octets du second fichier lus sur {second}"
+        );
     }
 
     #[test]

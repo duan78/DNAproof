@@ -82,8 +82,9 @@ suivent la [gestion sémantique](https://semver.org/lang/fr/).
   que le serveur tourne pouvait y créer des tâches.
 - **`adn-web`, formulaires** : 16 champs texte et 16 Kio de texte au plus. `PayloadConfig` ne
   borne pas l'extracteur `Multipart` : des dizaines de milliers de champs tenaient des giga-octets
-  en mémoire. La file est jugée avant que le fichier ne soit lu, et son contrôle et le dépôt
-  d'une tâche tiennent au même verrou.
+  en mémoire. Un second fichier est refusé dès l'en-tête de son champ : il était lu en entier,
+  jusqu'à la limite d'envoi, avant de l'être. La file est jugée avant que le fichier ne soit lu,
+  et son contrôle et le dépôt d'une tâche tiennent au même verrou.
 - **Manifestes forgés** : chaque schéma refuse une archive avant d'allouer ses tableaux quand les
   lectures reconnues sont moins nombreuses que les brins de données. Un manifeste d'une archive de
   200 octets annonçant deux milliards de blocs `fountain` faisait allouer des giga-octets de
