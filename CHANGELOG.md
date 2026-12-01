@@ -46,6 +46,14 @@ suivent la [gestion sémantique](https://semver.org/lang/fr/).
   archive de 25 Mio compte plus d'un million d'oligos : dix-sept allocations par oligo, dont la
   moitié en recopies. PostgreSQL reçoit mille lignes par requête (cent sur SQLite, dont la
   limite est de 999 paramètres).
+- **Chemins chauds de `ldpc` et `grass`** : le mot d'information et le mot de code d'un brin, les
+  rapports du canal et les décisions dures tiennent sur la pile ; la mémoire du treillis
+  (Viterbi, log-MAP) se réutilise d'une lecture à l'autre, une par thread — plus aucune
+  allocation par lecture ; la parité externe de `ldpc` et de `grass` se calcule bloc par bloc en
+  parallèle, comme le décodage. Mesuré au banc `criterion`, avant et après alternés sur un même
+  poste : l'encodage de 1 Mio passe de 420 à 170 ms (`grass`) et de 320 à 240 ms (`ldpc`) ; le
+  décodage `ldpc` abîmé (1 % de substitutions, couverture 3) gagne 10 à 16 % ; le log-MAP de
+  308 bits, 9 à 17 %. L'intact est inchangé.
 
 ### Sécurité
 

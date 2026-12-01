@@ -35,7 +35,7 @@
 use crate::codec::rng::{scramble_u24, unscramble_u24, SeededRng};
 use crate::codec::too_few;
 use crate::constraints::DnaConstraints;
-use crate::convolutional::{bcjr, encode as convolve, viterbi, TAIL};
+use crate::convolutional::{bcjr_with, encode_into as convolve_into, viterbi_with, Trellis, TAIL};
 use crate::error::{DnaError, Result};
 use crate::ldpc::LdpcCode;
 use crate::sequence::BASES;
@@ -250,23 +250,32 @@ fn keystream(index: u32, salt: u32) -> [u8; PAYLOAD_LEN] {
 }
 
 /// Bits d'information du brin, poids fort en tête : sel dispersé, index dispersé et masqué,
-/// charge utile masquée.
-fn information(index: u32, salt: u32, payload: &[u8], key: &[u8; PAYLOAD_LEN]) -> Vec<u8> {
-    let mut bits = Vec::with_capacity(INFO_BITS);
+/// charge utile masquée. Écrits dans `bits`, qui fait [`INFO_BITS`] octets : le brin tient sur la
+/// pile, et chaque essai de sel n'alloue rien.
+fn information_into(
+    index: u32,
+    salt: u32,
+    payload: &[u8],
+    key: &[u8; PAYLOAD_LEN],
+    bits: &mut [u8],
+) {
+    let mut at = 0usize;
     for (value, width) in [
         (wire_salt(salt), SALT_BITS),
         (scramble_u24(index) ^ index_mask(salt), INDEX_BITS),
     ] {
         for shift in (0..width as u32).rev() {
-            bits.push(((value >> shift) & 1) as u8);
+            bits[at] = ((value >> shift) & 1) as u8;
+            at += 1;
         }
     }
     for (value, mask) in payload.iter().zip(key) {
         for shift in (0..8).rev() {
-            bits.push(((value ^ mask) >> shift) & 1);
+            bits[at] = ((value ^ mask) >> shift) & 1;
+            at += 1;
         }
     }
-    bits
+    debug_assert_eq!(at, INFO_BITS);
 }
 
 /// Rang du bit `bit` du brin `strand` dans le mot de code d'un bloc de `strands` brins.
@@ -319,9 +328,19 @@ fn build_strand(
     salt_limit: u32,
 ) -> Result<Vec<u8>> {
     let mut dna = Vec::with_capacity(STRAND_LEN);
+    // Sur la pile, pour tous les essais de sel : le mot d'information et son mot de code.
+    let mut information = [0u8; INFO_BITS];
+    let mut coded = [0u8; CODED_BITS];
     for salt in 0..salt_limit {
         *salts_tried += 1;
-        let coded = convolve(&information(index, salt, payload, &keystream(index, salt)));
+        information_into(
+            index,
+            salt,
+            payload,
+            &keystream(index, salt),
+            &mut information,
+        );
+        convolve_into(&information, &mut coded);
         dna.clear();
         for pair in coded.as_chunks::<2>().0 {
             dna.push(BASES[usize::from(pair[0] << 1 | pair[1])]);
@@ -346,50 +365,73 @@ struct Parsed {
 }
 
 /// Ce que le canal dit de chaque bit de code d'une lecture : chaque base lue est crue avec le
-/// même poids, pour chacun de ses deux bits.
-fn received(read: &[u8]) -> Vec<f32> {
-    let mut llrs = Vec::with_capacity(CODED_BITS);
-    for &base in read {
+/// même poids, pour chacun de ses deux bits. Sur la pile : une lecture passe par là à chaque
+/// fois.
+fn received(read: &[u8]) -> [f32; CODED_BITS] {
+    let mut llrs = [0f32; CODED_BITS];
+    for (&base, pair) in read.iter().zip(llrs.chunks_exact_mut(2)) {
         let value = match base {
             b'A' => 0,
             b'C' => 1,
             b'G' => 2,
             _ => 3,
         };
-        llrs.push(if value & 2 == 0 {
+        pair[0] = if value & 2 == 0 {
             CONFIDENCE
         } else {
             -CONFIDENCE
-        });
-        llrs.push(if value & 1 == 0 {
+        };
+        pair[1] = if value & 1 == 0 {
             CONFIDENCE
         } else {
             -CONFIDENCE
-        });
+        };
     }
     llrs
 }
 
-/// Passe une lecture sur le treillis.
-fn parse_read(read: &[u8]) -> Parsed {
+/// Le log-MAP sur une lecture fautive : ses décisions, ses rapports a posteriori, et combien de
+/// bits de code il a changés face à la lecture (`hard`). Le mot de code redécidé est écrit dans
+/// `coded`.
+fn log_map(
+    trellis: &mut Trellis,
+    llrs: &[f32],
+    hard: &[u8; CODED_BITS],
+    coded: &mut [u8; CODED_BITS],
+) -> (Vec<u8>, Option<Vec<f32>>, usize) {
+    let soft = bcjr_with(trellis, llrs, &[0f32; INFO_BITS]).expect("longueur d'un brin");
+    convolve_into(&soft.bits, coded);
+    let fixed = coded
+        .iter()
+        .zip(hard)
+        .filter(|(&bit, &received)| bit != received)
+        .count();
+    (soft.bits, Some(soft.llrs), fixed)
+}
+
+/// Passe une lecture sur le treillis, dans la mémoire de `trellis`.
+fn parse_read(read: &[u8], trellis: &mut Trellis) -> Parsed {
     let llrs = received(read);
-    let hard: Vec<u8> = llrs.iter().map(|&llr| u8::from(llr < 0.0)).collect();
+    // Les décisions dures et le mot de code redécidé tiennent sur la pile.
+    let mut hard = [0u8; CODED_BITS];
+    for (hard, &llr) in hard.iter_mut().zip(&llrs) {
+        *hard = u8::from(llr < 0.0);
+    }
+    let mut coded = [0u8; CODED_BITS];
     // Viterbi d'abord, plus de dix fois plus vite. Si son chemin redonne la lecture à l'identique,
     // la lecture est un mot de code : ses rapports a posteriori dépassent tous la borne. Bornés,
     // ils valent donc le poids du canal, du signe de chaque bit — et le log-MAP n'a rien à ajouter.
     // Sinon, le log-MAP dit quel poids accorder à chaque bit d'une lecture fautive.
-    let (bits, posterior, fixed) = match viterbi(&llrs) {
-        Some(bits) if convolve(&bits) == hard => (bits, None, 0),
-        _ => {
-            let soft = bcjr(&llrs, &vec![0.0; INFO_BITS]).expect("longueur d'un brin");
-            // Bits corrigés : la lecture, face au mot de code redécidé.
-            let fixed = convolve(&soft.bits)
-                .iter()
-                .zip(&hard)
-                .filter(|(&bit, &received)| bit != received)
-                .count();
-            (soft.bits, Some(soft.llrs), fixed)
+    let (bits, posterior, fixed) = match viterbi_with(trellis, &llrs) {
+        Some(bits) => {
+            convolve_into(&bits, &mut coded);
+            if coded == hard {
+                (bits, None, 0)
+            } else {
+                log_map(trellis, &llrs, &hard, &mut coded)
+            }
         }
+        None => log_map(trellis, &llrs, &hard, &mut coded),
     };
     let salt = unwire_salt(
         bits[..SALT_BITS]
@@ -458,38 +500,56 @@ pub fn encode(
         payloads[layout.first_strand(block) + position].copy_from_slice(chunk);
     }
 
-    // Code externe : la parité de chaque bloc, brin par brin.
-    let mut full_code: Option<LdpcCode> = None;
-    for block in 0..layout.blocks as usize {
-        let (data_in, parity_in, first) = (
-            layout.data_in_block(block),
-            layout.parity_in_block(block),
-            layout.first_strand(block),
-        );
-        // Les blocs complets partagent la même matrice ; le dernier, plus court, a la sienne.
-        let short = (data_in != BLOCK_DATA).then(|| block_code(data_in, parity_in));
-        let code = match short.as_ref() {
-            Some(short) => short,
-            None => full_code.get_or_insert_with(|| block_code(data_in, parity_in)),
-        };
-        let mut info = vec![0u8; data_in * PAYLOAD_BITS];
-        for strand in 0..data_in {
-            for bit in 0..PAYLOAD_BITS {
-                info[position(data_in, bit, strand)] =
-                    bit_of(payloads[first + strand][bit / 8], bit);
-            }
-        }
-        let codeword = code.encode(&info)?;
-        let parity_bits = &codeword[data_in * PAYLOAD_BITS..];
-        for strand in 0..parity_in {
-            let mut payload = [0u8; PAYLOAD_LEN];
-            for (byte, slot) in payload.iter_mut().enumerate() {
-                let bits =
-                    (0..8).map(|bit| parity_bits[position(parity_in, byte * 8 + bit, strand)]);
-                *slot = byte_of(bits);
-            }
-            payloads[first + data_in + strand] = payload;
-        }
+    // Code externe : la parité de chaque bloc, brin par brin. Les blocs sont indépendants et se
+    // calculent de front, comme au décodage. Les blocs complets partagent la même matrice ; le
+    // dernier, plus court, a la sienne.
+    let blocks = layout.blocks as usize;
+    let full_code = (blocks > 0 && layout.data_in_block(0) == BLOCK_DATA)
+        .then(|| block_code(BLOCK_DATA, parity_of(BLOCK_DATA, params.parity)));
+    let short_code = (blocks > 0 && layout.data_in_block(blocks - 1) < BLOCK_DATA).then(|| {
+        block_code(
+            layout.data_in_block(blocks - 1),
+            layout.parity_in_block(blocks - 1),
+        )
+    });
+    let parity: Vec<Result<()>> = payloads
+        .par_chunks_mut(layout.full_block())
+        .enumerate()
+        .map_init(
+            || vec![0u8; BLOCK_DATA * PAYLOAD_BITS],
+            |info, (block, strands)| {
+                let data_in = layout.data_in_block(block);
+                let parity_in = layout.parity_in_block(block);
+                let code = if data_in == BLOCK_DATA {
+                    full_code.as_ref()
+                } else {
+                    short_code.as_ref()
+                }
+                .expect("le code d'un bloc est construit avant le calcul de sa parité");
+                info.resize(data_in * PAYLOAD_BITS, 0);
+                for strand in 0..data_in {
+                    for bit in 0..PAYLOAD_BITS {
+                        info[position(data_in, bit, strand)] =
+                            bit_of(strands[strand][bit / 8], bit);
+                    }
+                }
+                let codeword = code.encode(info)?;
+                let parity_bits = &codeword[data_in * PAYLOAD_BITS..];
+                for strand in 0..parity_in {
+                    let mut payload = [0u8; PAYLOAD_LEN];
+                    for (byte, slot) in payload.iter_mut().enumerate() {
+                        let bits = (0..8)
+                            .map(|bit| parity_bits[position(parity_in, byte * 8 + bit, strand)]);
+                        *slot = byte_of(bits);
+                    }
+                    strands[data_in + strand] = payload;
+                }
+                Ok(())
+            },
+        )
+        .collect();
+    if let Some(error) = parity.into_iter().find_map(|result| result.err()) {
+        return Err(error);
     }
 
     // Essais de sel au-delà desquels la recherche est vaine : refusée d'emblée si l'espace des
@@ -619,7 +679,11 @@ pub fn decode(reads: &[Vec<u8>], body_len: usize, parity: usize) -> Result<(Vec<
         .filter(|read| read.len() == STRAND_LEN)
         .collect();
     stats.reads_used = sized.len();
-    let parsed: Vec<Parsed> = sized.par_iter().map(|read| parse_read(read)).collect();
+    // Une mémoire de treillis par thread : d'une lecture à l'autre, plus rien n'est alloué.
+    let parsed: Vec<Parsed> = sized
+        .par_iter()
+        .map_init(Trellis::new, |trellis, read| parse_read(read, trellis))
+        .collect();
     stats.corrected = parsed.iter().filter(|parsed| parsed.fixed > 0).count();
     let kept: Vec<&Parsed> = parsed
         .iter()
@@ -747,7 +811,7 @@ mod tests {
     fn a_clean_read_takes_the_fast_path_and_gets_what_the_log_map_says() {
         let oligos = encode_of(&pseudo_random(13 * 30, 17), 20);
         for (index, oligo) in oligos.iter().enumerate() {
-            let fast = parse_read(oligo);
+            let fast = parse_read(oligo, &mut Trellis::new());
             assert_eq!(fast.index as usize, index);
             assert_eq!(fast.fixed, 0);
             assert!(
@@ -755,7 +819,7 @@ mod tests {
                 "brin {index}"
             );
             // Le log-MAP, borné, dit la même chose : ses rapports dépassent la borne.
-            let soft = bcjr(&received(oligo), &vec![0.0; INFO_BITS]).unwrap();
+            let soft = crate::convolutional::bcjr(&received(oligo), &[0f32; INFO_BITS]).unwrap();
             assert!(soft.llrs.iter().all(|&llr| llr.abs() > CONFIDENCE));
             let salt = unwire_salt(
                 soft.bits[..SALT_BITS]
@@ -787,10 +851,13 @@ mod tests {
             b'G' => b'T',
             _ => b'G',
         };
-        let repaired = parse_read(&damaged);
+        let repaired = parse_read(&damaged, &mut Trellis::new());
         assert_eq!(repaired.fixed, 1);
         assert_eq!(repaired.index as usize, 3);
-        assert_eq!(repaired.llrs, parse_read(&oligos[3]).llrs);
+        assert_eq!(
+            repaired.llrs,
+            parse_read(&oligos[3], &mut Trellis::new()).llrs
+        );
     }
 
     #[test]

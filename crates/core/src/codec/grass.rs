@@ -440,27 +440,38 @@ pub fn encode(
 
     // 2. Code externe : dans chaque bloc, pour chaque colonne de GF(47²) — deux symboles de
     //    charge utile —, la parité des données du bloc. Les places que le dernier bloc
-    //    n'occupe pas comptent pour zéro : c'est le même code pour tous les blocs.
+    //    n'occupe pas comptent pour zéro : c'est le même code pour tous les blocs. Les blocs
+    //    sont indépendants : ils se calculent de front, comme au décodage.
     let outer = GrassLayout::outer_code();
     let mut parity_symbols = vec![Gf47::new(0); layout.blocks * BLOCK_PARITY * payload];
-    let mut column = vec![Gf2209::zero(); BLOCK];
-    for block in 0..layout.blocks {
-        let count = layout.data_in_block(block);
-        for column_index in 0..columns {
-            column.fill(Gf2209::zero());
-            for (value, i) in column.iter_mut().zip(0..count) {
-                *value = pair(
-                    &data_symbols[(block * BLOCK_DATA + i) * payload..][..payload],
-                    column_index,
-                );
-            }
-            outer.add_parity(&mut column)?;
-            for (rank, value) in column[BLOCK_DATA..].iter().enumerate() {
-                let base = (block * BLOCK_PARITY + rank) * payload + 2 * column_index;
-                parity_symbols[base] = Gf47::new(value.a);
-                parity_symbols[base + 1] = Gf47::new(value.b);
-            }
-        }
+    let parity: Vec<Result<()>> = parity_symbols
+        .par_chunks_mut(BLOCK_PARITY * payload)
+        .enumerate()
+        .map_init(
+            || vec![Gf2209::zero(); BLOCK],
+            |column, (block, symbols)| {
+                let count = layout.data_in_block(block);
+                for column_index in 0..columns {
+                    column.fill(Gf2209::zero());
+                    for (value, i) in column.iter_mut().zip(0..count) {
+                        *value = pair(
+                            &data_symbols[(block * BLOCK_DATA + i) * payload..][..payload],
+                            column_index,
+                        );
+                    }
+                    outer.add_parity(column)?;
+                    for (rank, value) in column[BLOCK_DATA..].iter().enumerate() {
+                        let base = rank * payload + 2 * column_index;
+                        symbols[base] = Gf47::new(value.a);
+                        symbols[base + 1] = Gf47::new(value.b);
+                    }
+                }
+                Ok(())
+            },
+        )
+        .collect();
+    if let Some(error) = parity.into_iter().find_map(|result| result.err()) {
+        return Err(error);
     }
 
     // 3. Un brin par index : code interne, puis criblage par le nonce.

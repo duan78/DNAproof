@@ -14,6 +14,10 @@
 //!   treillis (algorithme log-MAP), dont le signe est la décision au sens du maximum a
 //!   posteriori.
 //!
+//! Les deux décodages ont une variante qui travaille dans une mémoire réutilisée d'une lecture à
+//! l'autre ([`Trellis`], [`viterbi_with`], [`bcjr_with`]) : lecture après lecture, plus rien
+//! n'est alloué.
+//!
 //! Les rapports de vraisemblance valent `ln P(bit = 0) / P(bit = 1)` : positif pour un bit à zéro.
 
 use std::sync::OnceLock;
@@ -69,15 +73,30 @@ pub const fn coded_len(bits: usize) -> usize {
 /// Bits de code du message, terminé par la queue. Chaque bit vaut 0 ou 1 : le bit de poids
 /// faible du premier polynôme, puis celui du second.
 pub fn encode(bits: &[u8]) -> Vec<u8> {
+    let mut coded = vec![0u8; coded_len(bits.len())];
+    encode_into(bits, &mut coded);
+    coded
+}
+
+/// Comme [`encode`], écrit dans `coded`, qui doit faire [`coded_len`](`bits.len()`) octets : le
+/// mot de code d'un brin tient sur la pile, et l'encodage n'alloue rien.
+pub fn encode_into(bits: &[u8], coded: &mut [u8]) {
+    assert_eq!(
+        coded.len(),
+        coded_len(bits.len()),
+        "la longueur du mot de code"
+    );
     let mut state = 0usize;
-    let mut coded = Vec::with_capacity(coded_len(bits.len()));
-    for &bit in bits.iter().chain(std::iter::repeat_n(&0, TAIL)) {
+    for (pair, &bit) in coded
+        .chunks_exact_mut(2)
+        .zip(bits.iter().chain(std::iter::repeat_n(&0, TAIL)))
+    {
         let edge = (state << 1) | usize::from(bit & 1);
-        coded.push(TABLES.1[edge] & 1);
-        coded.push(TABLES.1[edge] >> 1);
+        let output = TABLES.1[edge];
+        pair[0] = output & 1;
+        pair[1] = output >> 1;
         state = usize::from(TABLES.0[edge]);
     }
-    coded
 }
 
 /// Coût d'une transition pour un couple de rapports de vraisemblance : chaque bit de code à un
@@ -96,19 +115,95 @@ fn message_len(llrs: &[f32]) -> Option<usize> {
     (coded.is_multiple_of(2) && coded >= 2 * TAIL).then(|| coded / 2 - TAIL)
 }
 
+/// Poids des transitions d'un pas, par transition.
+type Weights = [f32; 2 * STATES];
+/// Pondération d'un pas, par état : le poids des chemins qui y passent.
+type Marginals = [f32; STATES];
+
+/// Mémoire de travail d'un décodage sur le treillis, réutilisée d'une lecture à l'autre : après
+/// la première, plus rien n'est alloué. Un décodeur qui lit des milliers de lectures en garde
+/// une par thread ([`viterbi_with`], [`bcjr_with`]).
+#[derive(Debug, Default)]
+pub struct Trellis {
+    /// Poids des transitions, par pas.
+    weights: Vec<Weights>,
+    /// En avant : `alpha[t][état]`, le poids des chemins qui mènent à chaque état en `t` pas.
+    alpha: Vec<Marginals>,
+    /// En arrière : `beta[t][état]`, le poids de la suite depuis chaque état en `t` pas.
+    beta: Vec<Marginals>,
+    /// Coût du meilleur chemin menant à chaque état, au pas précédent puis au pas courant.
+    forward: Vec<f32>,
+    backward: Vec<f32>,
+    /// Décision de chaque pas : un bit par état.
+    decisions: Vec<u64>,
+}
+
+impl Trellis {
+    /// Une mémoire vide, qui se règle à la première lecture.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Les tables du chemin le plus probable, pour un message de `bits` bits : le coût du
+    /// meilleur chemin à chaque état, au pas précédent puis au pas courant, et la décision de
+    /// chaque pas. Chacun ne touche que les tables de son algorithme : remplir celles du log-MAP
+    /// pour un Viterbi lui coûtait plus que ses trois allocations d'avant.
+    fn path_tables(&mut self, bits: usize) -> (&mut Vec<f32>, &mut Vec<f32>, &mut [u64]) {
+        let steps = bits + TAIL;
+        let Self {
+            forward,
+            backward,
+            decisions,
+            ..
+        } = self;
+        // Un état inatteignable coûte l'infini, sauf l'état nul d'où l'on part.
+        forward.resize(STATES, f32::INFINITY);
+        forward.fill(f32::INFINITY);
+        backward.resize(STATES, 0.0);
+        decisions.resize(steps, 0);
+        (forward, backward, decisions)
+    }
+
+    /// Les tables du log-MAP, pour un message de `bits` bits : les poids des transitions, et les
+    /// pondérations en avant et en arrière. Chaque ligne est réécrite avant d'être lue, sauf
+    /// l'état de départ des chemins : les pondérations repartent de moins l'infini.
+    fn map_tables(&mut self, bits: usize) -> (&mut [Weights], &mut [Marginals], &mut [Marginals]) {
+        let steps = bits + TAIL;
+        self.weights.resize(steps, [0f32; 2 * STATES]);
+        self.alpha.resize(steps + 1, [f32::NEG_INFINITY; STATES]);
+        self.beta.resize(steps + 1, [f32::NEG_INFINITY; STATES]);
+        self.alpha.fill([f32::NEG_INFINITY; STATES]);
+        self.beta.fill([f32::NEG_INFINITY; STATES]);
+        let Self {
+            weights,
+            alpha,
+            beta,
+            ..
+        } = self;
+        (weights, alpha, beta)
+    }
+}
+
 /// Le chemin le plus probable du treillis : les bits d'information décidés.
 ///
 /// Chaque position de code apporte son rapport de vraisemblance ; un bit à un coûte le rapport
 /// de sa position, et le chemin de moindre coût l'emporte. `None` si `llrs` ne porte pas un
 /// nombre entier de couples, ou moins que la queue.
 pub fn viterbi(llrs: &[f32]) -> Option<Vec<u8>> {
+    viterbi_with(&mut Trellis::new(), llrs)
+}
+
+/// Comme [`viterbi`], dans la mémoire de `trellis`.
+pub fn viterbi_with(trellis: &mut Trellis, llrs: &[f32]) -> Option<Vec<u8>> {
     let bits = message_len(llrs)?;
     let steps = bits + TAIL;
+    let (forward, backward, decisions) = trellis.path_tables(bits);
+    // Le temps de la recherche, les deux tables sont des variables locales : leurs descripteurs
+    // restent en registres, comme s'ils venaient d'être alloués.
+    let mut previous = std::mem::take(forward);
+    let mut current = std::mem::take(backward);
     // Coût du meilleur chemin menant à chaque état ; infini pour un état inatteignable.
-    let mut previous = vec![f32::INFINITY; STATES];
     previous[0] = 0.0;
-    let mut current = vec![0f32; STATES];
-    let mut decisions = vec![0u64; steps];
     for (step, pair) in llrs.as_chunks::<2>().0.iter().enumerate() {
         let (first, second) = (pair[0], pair[1]);
         let mut chosen = 0u64;
@@ -129,6 +224,9 @@ pub fn viterbi(llrs: &[f32]) -> Option<Vec<u8>> {
         decisions[step] = chosen;
         std::mem::swap(&mut previous, &mut current);
     }
+    // Les tables reprennent leur place, pour la lecture suivante.
+    *forward = previous;
+    *backward = current;
     // Retour sur le chemin, depuis l'état nul final.
     let mut state = 0usize;
     let mut decoded = vec![0u8; bits];
@@ -192,15 +290,20 @@ pub struct Soft {
 /// *a priori* (`prior`, nul pour un bit sans préférence). `None` si les longueurs ne se
 /// correspondent pas.
 pub fn bcjr(llrs: &[f32], prior: &[f32]) -> Option<Soft> {
+    bcjr_with(&mut Trellis::new(), llrs, prior)
+}
+
+/// Comme [`bcjr`], dans la mémoire de `trellis`.
+pub fn bcjr_with(trellis: &mut Trellis, llrs: &[f32], prior: &[f32]) -> Option<Soft> {
     let bits = message_len(llrs)?;
     if prior.len() != bits {
         return None;
     }
     let steps = bits + TAIL;
+    let (weights, alpha, beta) = trellis.map_tables(bits);
     // Poids des transitions, par pas : la log-vraisemblance de leurs bits de code et de leur bit
     // d'entrée, à une constante près par pas (elle disparaît des différences). Rapports et a
     // priori sont pris par moitié, pour que les sorties soient des rapports de vraisemblance.
-    let mut weights = vec![[0f32; 2 * STATES]; steps];
     for (step, weights) in weights.iter_mut().enumerate() {
         let (first, second) = (llrs[2 * step] / 2.0, llrs[2 * step + 1] / 2.0);
         let apriori = (if step < bits { prior[step] } else { 0.0 }) / 2.0;
@@ -209,8 +312,8 @@ pub fn bcjr(llrs: &[f32], prior: &[f32]) -> Option<Soft> {
         }
     }
 
-    // En avant : alpha[t][état] pondère les chemins qui mènent à chaque état en t pas.
-    let mut alpha = vec![vec![f32::NEG_INFINITY; STATES]; steps + 1];
+    // En avant : alpha[t][état] pondère les chemins qui mènent à chaque état en t pas. Chaque
+    // table tient d'un bloc, un pas par ligne — et dans la mémoire du treillis, rien n'est alloué.
     alpha[0][0] = 0.0;
     for step in 0..steps {
         let (before, after) = alpha.split_at_mut(step + 1);
@@ -222,7 +325,6 @@ pub fn bcjr(llrs: &[f32], prior: &[f32]) -> Option<Soft> {
         }
     }
     // En arrière : beta[t][état] pondère la suite, de l'état en t pas jusqu'à l'état nul final.
-    let mut beta = vec![vec![f32::NEG_INFINITY; STATES]; steps + 1];
     beta[steps][0] = 0.0;
     for step in (0..steps).rev() {
         let (before, after) = beta.split_at_mut(step + 1);
@@ -391,6 +493,44 @@ mod tests {
             soft_restored > hard_restored + 10,
             "souple {soft_restored}, dur {hard_restored}"
         );
+    }
+
+    #[test]
+    fn a_reused_trellis_gives_the_same_answers() {
+        // Régression : deux blocs de quarante kibioctets par lecture passaient, en parallèle,
+        // par un chemin d'allocateur lent et disputé. La mémoire se réutilise ; elle ne doit
+        // rien garder d'une lecture à l'autre, ni d'une longueur à l'autre.
+        let mut trellis = Trellis::new();
+        for (len, seed) in [
+            (200usize, 3u64),
+            (50, 5),
+            (300, 7),
+            (200, 11),
+            (0, 13),
+            (148, 19),
+        ] {
+            let bits = random_bits(len, seed);
+            let coded = encode(&bits);
+            let burst: Vec<usize> = (0..coded.len().min(9)).collect();
+            let llrs = channel(&coded, &burst, 4.0);
+            assert_eq!(
+                viterbi_with(&mut trellis, &llrs),
+                viterbi(&llrs),
+                "viterbi, {len} bits"
+            );
+            assert_eq!(
+                bcjr_with(&mut trellis, &llrs, &vec![0.0; len]),
+                bcjr(&llrs, &vec![0.0; len]),
+                "log-MAP, {len} bits"
+            );
+        }
+        // Une longueur incohérente ne laisse rien qui compte pour la lecture suivante.
+        assert!(viterbi_with(&mut trellis, &[1.0; 11]).is_none());
+        assert!(bcjr_with(&mut trellis, &[1.0; 12], &[0.0]).is_none());
+        let bits = random_bits(20, 17);
+        let coded = encode(&bits);
+        let llrs: Vec<f32> = coded.iter().map(|&bit| 1.0 - 2.0 * bit as f32).collect();
+        assert_eq!(viterbi_with(&mut trellis, &llrs).unwrap(), bits);
     }
 
     #[test]
