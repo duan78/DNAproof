@@ -369,7 +369,8 @@ struct Parsed {
 /// fois.
 fn received(read: &[u8]) -> [f32; CODED_BITS] {
     let mut llrs = [0f32; CODED_BITS];
-    for (&base, pair) in read.iter().zip(llrs.chunks_exact_mut(2)) {
+    let pairs = llrs.as_chunks_mut::<2>().0;
+    for (&base, pair) in read.iter().zip(pairs) {
         let value = match base {
             b'A' => 0,
             b'C' => 1,

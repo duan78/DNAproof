@@ -87,8 +87,11 @@ pub fn encode_into(bits: &[u8], coded: &mut [u8]) {
         "la longueur du mot de code"
     );
     let mut state = 0usize;
+    // La longueur est paire, l'assertion le garantit : il n'y a pas de reste.
     for (pair, &bit) in coded
-        .chunks_exact_mut(2)
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
         .zip(bits.iter().chain(std::iter::repeat_n(&0, TAIL)))
     {
         let edge = (state << 1) | usize::from(bit & 1);
