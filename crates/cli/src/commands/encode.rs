@@ -16,7 +16,7 @@ pub(crate) fn run(
     let data =
         std::fs::read(input).with_context(|| format!("impossible de lire {}", input.display()))?;
     let archive = archive_path(output, input);
-    if archive == input {
+    if crate::commands::same_file(&archive, input) {
         bail!("l'archive écraserait le fichier d'entrée : indiquer un autre chemin avec -o");
     }
 

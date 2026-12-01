@@ -1,6 +1,7 @@
 target/
 .git/
 .github/
+.claude/
 .zcode/
 .video_agent/
 *.md

@@ -12,12 +12,20 @@ FROM rust:1.94-slim AS builder
 
 WORKDIR /build
 
-# Manifestes et verrou d'abord : la couche des dépendances reste en cache si seules les sources
-# changent. Le verrou est suivi dans le dépôt, et la construction s'y tient.
+# Manifestes, verrou et sources : le verrou est suivi dans le dépôt, et la construction s'y
+# tient.
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
 
-RUN cargo build --release --locked -p adn-cli -p adn-web
+# Le registre des dépendances et les artefacts de compilation vivent dans des caches de
+# BuildKit, pas dans les couches de l'image : une retouche du code ne recompile que le dépôt,
+# les dépendances restent faites. (La copie des sources à elle seule invalidait la couche
+# précédente : tout était recompilé à chaque changement.)
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/build/target \
+    cargo build --release --locked -p adn-cli -p adn-web \
+    && cp target/release/adn target/release/adn-web /usr/local/bin/
 
 # ─── Runtime ─────────────────────────────────────────────────────────────────
 # Ni OpenSSL ni base : SQLite est compilé dans l'exécutable, et le serveur ne parle pas TLS
@@ -33,7 +41,9 @@ RUN useradd --system --create-home --shell /usr/sbin/nologin adn
 
 WORKDIR /app
 
-COPY --from=builder /build/target/release/adn /build/target/release/adn-web /usr/local/bin/
+# Sortis du cache par l'étape de construction : un montage de cache ne fait pas partie de la
+# couche, et cette étape n'y verrait rien.
+COPY --from=builder /usr/local/bin/adn /usr/local/bin/adn-web /usr/local/bin/
 
 # Pages, fichiers statiques et configuration.
 COPY crates/web/templates/ ./templates/

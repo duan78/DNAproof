@@ -302,7 +302,8 @@ fn serve_file(
     }
 }
 
-/// Le nom sous lequel proposer le résultat d'une tâche réussie.
+/// Le nom sous lequel proposer le résultat d'une tâche réussie. La tâche est lue une fois : trois
+/// lectures d'affilée laissaient entre elles un instant où elle pouvait être retirée.
 // Une réponse d'erreur ne voyage qu'une fois, à l'échec : la boxer ne gagnerait rien.
 #[allow(clippy::result_large_err)]
 fn download_target(
@@ -311,25 +312,18 @@ fn download_target(
     kind: JobKind,
 ) -> Result<(String, String), HttpResponse> {
     let id = job_id(raw_id)?;
-    match app.jobs.get(&id) {
-        Some(job) if job.kind == kind => {}
-        _ => return Err(refusal(StatusCode::NOT_FOUND, "tâche inconnue")),
+    let unknown = || refusal(StatusCode::NOT_FOUND, "tâche inconnue");
+    let job = app.jobs.get(&id).ok_or_else(unknown)?;
+    if job.kind != kind {
+        return Err(unknown());
     }
-    if app
-        .jobs
-        .get(&id)
-        .is_some_and(|job| job.status != JobStatus::Complete)
-    {
+    if job.status != JobStatus::Complete {
         return Err(refusal(
             StatusCode::NOT_FOUND,
             "cette tâche n'a rien à télécharger",
         ));
     }
-    let file_name = app
-        .jobs
-        .get(&id)
-        .and_then(|job| job.file_name)
-        .unwrap_or_else(|| UNNAMED_FILE.to_string());
+    let file_name = job.file_name.unwrap_or_else(|| UNNAMED_FILE.to_string());
     Ok((id, file_name))
 }
 

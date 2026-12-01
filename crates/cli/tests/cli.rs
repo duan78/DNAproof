@@ -284,6 +284,73 @@ fn max_output_bounds_the_restored_file() {
 }
 
 #[test]
+fn an_output_that_is_an_input_by_another_path_is_refused() {
+    // Régression : les chemins se comparaient composant par composant. Ce qui mène au même
+    // fichier par un autre chemin — `dossier/../f.fasta`, une autre casse sur Windows, un lien —
+    // n'était pas reconnu, et la sortie écrasait son entrée.
+    let sandbox = Sandbox::new("ecrase");
+    std::fs::create_dir_all(sandbox.path("inner")).unwrap();
+    let input = sandbox.write("f.bin", &pseudo_random(300, 23));
+    let data = std::fs::read(&input).unwrap();
+
+    let archive = sandbox.path("f.fasta");
+    let encoded = adn(&[
+        "encode",
+        "-i",
+        input.to_str().unwrap(),
+        "-o",
+        archive.to_str().unwrap(),
+    ]);
+    assert!(encoded.status.success(), "{}", stderr(&encoded));
+    let archive_str = archive.to_str().unwrap();
+    let reads = std::fs::read_to_string(&archive).unwrap();
+
+    // Un autre chemin vers le même fichier.
+    let alias = sandbox.path("inner/../f.fasta");
+    assert_ne!(alias, archive, "deux chemins distincts");
+    let alias_str = alias.to_str().unwrap();
+
+    // Encoder l'archive vers elle-même : refusé, et lue telle quelle.
+    let refused = adn(&["encode", "-i", archive_str, "-o", alias_str]);
+    assert!(!refused.status.success(), "l'entrée devait être protégée");
+    assert!(
+        stderr(&refused).contains("écraserait"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(std::fs::read_to_string(&archive).unwrap(), reads);
+
+    // Décoder vers l'archive : refusé, par l'autre chemin comme par le sien.
+    for output in [alias_str, archive_str] {
+        let refused = adn(&["decode", "-i", archive_str, "-o", output]);
+        assert!(!refused.status.success(), "l'archive devait être protégée");
+        assert!(
+            stderr(&refused).contains("est une des entrées"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+
+    // Aucun temporaire à côté, et l'archive est intacte : elle rend toujours le fichier.
+    let leftovers: Vec<_> = std::fs::read_dir(sandbox.path("."))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".part"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    let restored = sandbox.path("rendu.bin");
+    let decoded = adn(&[
+        "decode",
+        "-i",
+        archive.to_str().unwrap(),
+        "-o",
+        restored.to_str().unwrap(),
+    ]);
+    assert!(decoded.status.success(), "{}", stderr(&decoded));
+    assert_eq!(std::fs::read(&restored).unwrap(), data);
+}
+
+#[test]
 fn reads_can_be_shuffled_renamed_wrapped_and_lowercased() {
     let sandbox = Sandbox::new("shuffle");
     let data = pseudo_random(4_000, 11);
@@ -774,6 +841,36 @@ fn visualize_prints_tables_json_and_html() {
     .status
     .success());
     serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&file).unwrap()).unwrap();
+
+    // Avec `--json`, le rapport va aussi sur la sortie standard — fichier ou pas, comme aux
+    // autres sous-commandes.
+    let reported = json(&adn(&[
+        "visualize",
+        "-i",
+        archive_str,
+        "-f",
+        "json",
+        "-o",
+        file.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(reported["pool"]["oligos"], report["pool"]["oligos"]);
+
+    // La page montre ce que le tableau montre : trente séquences sans `--all`, toutes avec.
+    let total = report["pool"]["oligos"].as_u64().unwrap() as usize;
+    assert!(total > 30, "l'archive compte assez de séquences : {total}");
+    let page = stdout(&adn(&["visualize", "-i", archive_str, "-f", "html"]));
+    assert_eq!(page.matches("<tr><td>").count(), 30, "{page}");
+    assert!(page.contains("autres séquences"));
+    let every = stdout(&adn(&[
+        "visualize",
+        "-i",
+        archive_str,
+        "-f",
+        "html",
+        "--all",
+    ]));
+    assert_eq!(every.matches("<tr><td>").count(), total);
 }
 
 #[test]

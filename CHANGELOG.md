@@ -36,6 +36,12 @@ suivent la [gestion sémantique](https://semver.org/lang/fr/).
   secondes, au lieu de cinq. Deux tâches qui archivent de front, ou une suppression pendant un
   archivage, faisaient échouer la seconde (`database is locked`) dès que la première durait plus
   de cinq secondes.
+- **`adn visualize`** : avec `--json`, le rapport va aussi sur la sortie standard, même avec
+  `-o` — comme aux autres sous-commandes, qui ne se taisent pas. Et la page HTML montre les
+  30 premières séquences sans `--all`, comme le tableau : elle les listait toutes.
+- **Ligne de commande** : une sortie qui désigne une entrée par un autre chemin —
+  `dossier/../archive.fasta`, une autre casse sous Windows, un lien — est refusée, au lieu
+  d'écraser le fichier qu'on vient de lire. Les chemins se comparaient composant par composant.
 
 ### Modifié
 
@@ -60,6 +66,13 @@ suivent la [gestion sémantique](https://semver.org/lang/fr/).
   FASTA/FASTQ un à un (`fasta::Reader`), qui rend, erreur comprise, ce que la lecture entière.
   Une écriture abandonnée — une erreur, une interruption — emporte désormais son fichier
   temporaire, au lieu de le laisser à côté du fichier visé.
+- **`adn-web`** : la liste des tâches n'entretient plus qu'un rafraîchissement. Une suppression
+  pendant qu'une tâche tourne ajoutait une boucle de plus, toutes interrogent le serveur chaque
+  seconde. Et le résultat d'une tâche est lu une fois par téléchargement, non trois.
+- **Image Docker** : le registre des dépendances et les artefacts de compilation passent par
+  des caches de BuildKit — une retouche du code ne recompile que le dépôt. Le commentaire qui
+  l'annonçait était faux : la copie des sources invalidait la couche, et tout était refait.
+- `.claude/` (réglages locaux des agents) n'est plus suivi par git, ni envoyé au démon Docker.
 
 ### Sécurité
 

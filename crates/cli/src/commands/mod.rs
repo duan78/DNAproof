@@ -44,6 +44,20 @@ pub(crate) fn read_reads(paths: &[PathBuf]) -> anyhow::Result<Vec<Record>> {
     Ok(records)
 }
 
+/// Vrai si deux chemins désignent le même fichier. Égaux tels quels, oui ; sinon par leur
+/// chemin canonique quand tous deux existent — `./arc.fasta` et `arc.fasta` sont le même
+/// fichier, et deux écritures de la même casse aussi sur Windows.
+pub(crate) fn same_file(first: &Path, second: &Path) -> bool {
+    if first == second {
+        return true;
+    }
+    let canonical = |path: &Path| std::fs::canonicalize(path).ok();
+    matches!(
+        (canonical(first), canonical(second)),
+        (Some(first), Some(second)) if first == second
+    )
+}
+
 /// Séquences seules : les en-têtes ne portent aucune information utile au décodage.
 pub(crate) fn sequences(records: &[Record]) -> Vec<Vec<u8>> {
     records

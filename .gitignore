@@ -21,7 +21,8 @@ crates/web/uploads/
 .DS_Store
 Thumbs.db
 
-# ZCode session files
+# Réglages locaux des agents (Claude Code, ZCode) : propres à chaque poste
+.claude/
 .zcode/
 .video_agent/
 

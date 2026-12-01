@@ -402,6 +402,16 @@ window.ADN = (function () {
         return row;
     }
 
+    // Un seul rafraîchissement attend à la fois : un rendu demandé à la main — après une
+    // suppression, pendant qu'une tâche tourne — remplace celui qui attendait. Sinon chaque
+    // suppression ajoutait une boucle de plus, toutes interrogant le serveur chaque seconde.
+    let refreshTimer = null;
+
+    function refreshSoon() {
+        window.clearTimeout(refreshTimer);
+        refreshTimer = window.setTimeout(renderJobs, 1000);
+    }
+
     async function renderJobs() {
         const container = document.getElementById("jobs");
         if (!container) return;
@@ -423,7 +433,7 @@ window.ADN = (function () {
             container.append(table);
             // La liste se rafraîchit tant qu'une tâche tourne.
             if (jobs.some((job) => job.status === "queued" || job.status === "running")) {
-                setTimeout(renderJobs, 1000);
+                refreshSoon();
             }
         } catch (error) {
             container.textContent = "";
@@ -437,6 +447,7 @@ window.ADN = (function () {
         if (!response.ok && response.status !== 404) {
             window.alert(`Suppression impossible : ${await describe(response)}`);
         }
+        window.clearTimeout(refreshTimer);
         renderJobs();
     }
 

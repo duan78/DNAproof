@@ -41,7 +41,10 @@ pub(crate) fn run(
     }
 
     let output = output.unwrap_or_else(|| default_output(&inputs[0]));
-    if inputs.contains(&output) {
+    if inputs
+        .iter()
+        .any(|input| crate::commands::same_file(input, &output))
+    {
         bail!(
             "le fichier à écraser ({}) est une des entrées ; indiquer un autre chemin avec -o",
             output.display()
